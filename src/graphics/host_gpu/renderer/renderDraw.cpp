@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/presenter.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -1408,6 +1409,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.OrderIndirectReads();
 	}
 	auto&      occlusion_queries = m_context.GetOcclusionQueries();
+	if (state.color_count == 1) {
+		Presenter::NoteColorTarget(state.color_info[0].desc.info.data.address);
+	}
 	const auto record            = [&](const RenderState& pass) {
 		buffer.BeginRendering(pass);
 		buffer.BindGraphicsPipeline(pipeline.pipeline);

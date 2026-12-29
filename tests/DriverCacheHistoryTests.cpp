@@ -183,6 +183,17 @@ void TestCoverage() {
   in.cache_loaded = true;
   in.covered = 77;
   in.build = 77;
+  // A session that crashed recorded entries the cache file never got: it is not covered.
+  {
+    auto crashed     = in;
+    crashed.covered  = Coverage::Key(in.build, 10);
+    crashed.build    = Coverage::Key(in.build, 11);
+    const bool grown = Coverage::Decide(crashed) == Decision::StartOtherBuild;
+    crashed.build    = Coverage::Key(in.build, 10);
+    Check(grown && Coverage::Decide(crashed) == Decision::Covered &&
+              Coverage::Key(0, 10) == 0,
+          "entries recorded after the last save count as covered");
+  }
   Check(Coverage::Decide(in) == Decision::Covered,
         "a cache this build covers starts nothing");
   in.build = 78;

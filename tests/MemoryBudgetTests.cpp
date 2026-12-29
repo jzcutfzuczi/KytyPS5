@@ -21,6 +21,7 @@ using Libs::Graphics::MemoryBudget::LiveMarks;
 using Libs::Graphics::MemoryBudget::LostAccessReport;
 using Libs::Graphics::MemoryBudget::MiB;
 using Libs::Graphics::MemoryBudget::Monitor;
+using Libs::Graphics::MemoryBudget::MarksAfterDrop;
 using Libs::Graphics::MemoryBudget::TextureMarks;
 using Libs::Graphics::MemoryBudget::UnusedInBlocks;
 
@@ -43,8 +44,8 @@ void TestLimit() {
         "unused block memory is not blocks minus allocations");
   Check(UnusedInBlocks({.blocks = GiB, .allocations = 2 * GiB}) == 0,
         "allocations above the blocks do not clamp to zero");
-  Check(AllocatorBlockSize == 64 * MiB && AllocatorBlockSize % (2 * MiB) == 0,
-        "the allocator block size is not 64 MiB");
+  Check(AllocatorBlockSize == 16 * MiB && AllocatorBlockSize % (2 * MiB) == 0,
+        "the allocator block size is not 16 MiB");
 
   Check(DriverHeadroom(2 * GiB) == 256 * MiB,
         "small budgets do not keep 256 MiB");
@@ -126,12 +127,28 @@ void TestMarks() {
   Check(marks.Budget() == 10148 * MiB, "the hysteresis moved the budget");
   Check(marks.Update(9227 * MiB, 3 * s),
         "a budget drop is not followed at once");
-  Check(marks.Texture() == TextureMarks(9227 * MiB) &&
-            marks.Buffer() == BufferMarks(9227 * MiB) &&
+  Check(marks.Texture() == MarksAfterDrop(TextureMarks(9227 * MiB),
+                                          TextureMarks(10148 * MiB),
+                                          9227 * MiB) &&
+            marks.Buffer() == MarksAfterDrop(BufferMarks(9227 * MiB),
+                                             BufferMarks(10148 * MiB),
+                                             9227 * MiB) &&
             marks.Generation() == 2,
         "the marks do not follow the dropped budget");
-  Check(marks.Texture().critical < TextureMarks(10148 * MiB).critical,
-        "a smaller budget does not lower the critical mark");
+  Check(marks.Texture() == TextureMarks(10148 * MiB),
+        "a drop the marks have room for moved them");
+  // A 16 GB card: the smaller budget has room for the usage (11,963 MiB) that
+  // its own critical mark (11,420 MiB) would call short.
+  LiveMarks drop;
+  Check(drop.Update(14426 * MiB, 0) && drop.Update(13059 * MiB, s),
+        "a budget drop is not followed at once");
+  Check(drop.Texture().pressure / MiB == 9510 &&
+            drop.Texture().critical / MiB == 12547,
+        "a drop took the marks further down than the budget needs");
+  Check(drop.Update(8000 * MiB, 2 * s) &&
+            drop.Texture().critical == 7488 * MiB &&
+            drop.Texture().pressure == 6976 * MiB,
+        "a deep drop leaves the marks above the budget");
   Check(!marks.Update(9227 * MiB + 300 * MiB, 4 * s),
         "a fluctuation moves the marks");
 

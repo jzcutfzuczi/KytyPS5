@@ -823,7 +823,13 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		info.guest_format = cached.info.guest_format;
 		info.metadata     = cached.info.metadata;
 	}
-	info.htile_initial_clear  = false;
+	// PPSA07631
+	// An image heap can create the color view of new depth memory before the first depth bind.
+	// Unless something was written through that view, it only holds what the memory held before,
+	// and the depth target still starts from its HTile clear, as without the view. Its old bytes
+	// showed as white or black tiles for a frame.
+	info.htile_initial_clear = requested.IsDepth() && !cached.info.IsDepth() &&
+	                           cached.native_write_sequence == 0 && !cached.IsGpuModified();
 	const auto replacement_id =
 	    InsertImage(info, binding == BindingType::Texture ? cached.backing.memory_class
 	                                                      : MemoryPriority::Class::Target);
@@ -1412,13 +1418,12 @@ void TextureCache::ReportHoldReturn(Image& image, const char* contents) {
 }
 
 void TextureCache::UpdateLayoutHolds(uint64_t usage_limit) {
-	// Memory is short at the critical mark, where the collector starts deleting in earnest, or at
-	// the usage limit, where the over-limit pass gives memory back at once: the marks selection
-	// feedback starts binding null at. There the hold yields, and below it the hold uses only what
-	// is left above HeadroomBytes under that point, so cards with little memory keep what they
-	// keep today.
-	const auto short_at =
-	    usage_limit == 0 ? m_critical_gc_memory : std::min(m_critical_gc_memory, usage_limit);
+	// Memory is short at the usage limit, where the over-limit pass gives memory back at once (at
+	// the critical mark when the budget is unknown). There the hold yields, and below it the hold
+	// uses only what is left above HeadroomBytes under that point. The critical mark is too early:
+	// the collector passes that start there leave held images alone, and a title that stays above
+	// it for minutes showed old contents each time it returned to a released placement.
+	const auto short_at = usage_limit == 0 ? m_critical_gc_memory : usage_limit;
 	const bool active = m_total_used_memory < short_at;
 	const auto rest =
 	    m_total_used_memory - std::min(m_total_used_memory, m_layout_holds.HeldBytes());
@@ -1824,6 +1829,13 @@ void TextureCache::InitializeImage(ImageId id) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
 		UploadImage(image, *source, source_offset);
+		if (image.info.IsBlock()) {
+			m_block_pools[image.info.data.address] = image.info.bytes_per_block;
+		}
+		if (written_back && IsBlockPool(image.info)) {
+			// The record may be gone by the next time: a buffer over the memory takes the bytes too.
+			m_buffer_cache.TakeImageWriteBack(source->Handle(), source_offset, image.info.data, {});
+		}
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();
@@ -1853,12 +1865,7 @@ void TextureCache::NoteWrittenBack(const GuestRange& range, uint64_t tick,
                                    const WrittenBackLayout&   layout,
                                    const WrittenBackMetadata& metadata) {
 	ForgetWrittenBack(range.address, range.size, false);
-	// Buffer writes test every record: the oldest go first (an image created over their memory
-	// then takes what a buffer holds of it, as before the record).
-	if (m_written_back.size() == MaxWrittenBack) {
-		m_written_back.erase(m_written_back.begin());
-	}
-	m_written_back.push_back({range, tick, layout, metadata});
+	m_written_back.insert_or_assign(range.address, WrittenBack {range, tick, layout, metadata});
 }
 
 void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok) {
@@ -1867,25 +1874,70 @@ void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool cover
 	}
 	// A write range that covers a record whole may be conservative (the extent of a written V#):
 	// as for images (PrepareGpuBufferWrite), it says nothing about the bytes it changed.
-	std::erase_if(m_written_back, [&](const WrittenBack& record) {
-		const auto& range  = record.range;
-		const bool  hits   = range.address < address + size && address < range.End();
-		const bool  covers = address <= range.address && address + size >= range.End();
-		return hits && !(covered_ok && covers);
-	});
+	const auto end   = address + size;
+	auto       first = m_written_back.lower_bound(address);
+	// The records do not overlap, so only the one before can reach into the range.
+	if (first != m_written_back.begin()) {
+		if (const auto before = std::prev(first); before->second.range.End() > address) {
+			m_written_back.erase(before);
+		}
+	}
+	const auto last = m_written_back.lower_bound(end);
+	if (!covered_ok) {
+		m_written_back.erase(first, last);
+	} else if (first != last) {
+		// All but the last one end before the next one starts, inside the range.
+		if (const auto final = std::prev(last); final->second.range.End() > end) {
+			m_written_back.erase(final);
+		}
+	}
+}
+
+std::map<uint64_t, TextureCache::WrittenBack>::iterator
+TextureCache::FindWrittenBack(const GuestRange& range) {
+	auto record = m_written_back.upper_bound(range.address);
+	if (record == m_written_back.begin()) {
+		return m_written_back.end();
+	}
+	--record;
+	return range.End() <= record->second.range.End() ? record : m_written_back.end();
+}
+
+bool TextureCache::IsBlockPool(const ImageInfo& info) const {
+	if (info.IsBlock()) {
+		return true;
+	}
+	const auto pool = m_block_pools.find(info.data.address);
+	return pool != m_block_pools.end() && pool->second == info.bytes_per_block &&
+	       info.samples == 1 && !info.IsDepth();
 }
 
 std::optional<uint64_t> TextureCache::TakeWrittenBack(Image& image) {
 	const auto& range  = image.info.data;
-	const auto  record = std::ranges::find_if(m_written_back, [&](const WrittenBack& entry) {
-		return entry.range.address <= range.address && range.End() <= entry.range.End();
-	});
+	const auto  record = FindWrittenBack(range);
 	if (record == m_written_back.end()) {
 		return std::nullopt;
 	}
-	const auto tick = record->tick;
-	if (record->layout != WrittenBackLayout::Of(image.info)) {
+	const auto tick = record->second.tick;
+	if (record->second.layout != WrittenBackLayout::Of(image.info)) {
+		// The blocks of a compressed image, written back from the uncompressed image they were
+		// written through, are that image's bytes (DownloadImageMemory updates the buffers for the
+		// other direction).
+		const auto& layout = record->second.layout;
+		const bool  blocks = !layout.block_compressed && image.info.IsBlock() &&
+		                    layout.bytes_per_block == image.info.bytes_per_block &&
+		                    vk::Extent2D {layout.pitch, layout.extent.height} ==
+		                        image.info.BlockExtent() &&
+		                    layout.resources == image.info.resources &&
+		                    layout.tile_mode == image.info.tile_mode &&
+		                    record->second.range.address == range.address;
 		m_written_back.erase(record);
+		if (blocks) {
+			return tick;
+		}
+		// The upload reads guest memory where no buffer holds the bytes: they must have landed.
+		m_scheduler.Wait(tick);
+		m_scheduler.WaitPriorityOperations(tick);
 		return std::nullopt;
 	}
 	// The record stays: until a buffer write or an unmap touches the memory, or another write-back
@@ -1900,16 +1952,14 @@ void TextureCache::AdoptWrittenBackMetadata(Image& image) {
 		return;
 	}
 	const auto& range  = image.info.data;
-	const auto  record = std::ranges::find_if(m_written_back, [&](const WrittenBack& entry) {
-		return entry.range.address <= range.address && range.End() <= entry.range.End() &&
-		       entry.layout == WrittenBackLayout::Of(image.info);
-	});
-	if (record == m_written_back.end()) {
+	const auto  record = FindWrittenBack(range);
+	if (record == m_written_back.end() ||
+	    record->second.layout != WrittenBackLayout::Of(image.info)) {
 		return;
 	}
 	// The image starts from the written-back native contents, so it continues that image's
 	// metadata history: a clear code read before them stays stale.
-	const auto& metadata = record->metadata;
+	const auto& metadata = record->second.metadata;
 	image.native_write_sequence =
 	    std::max(image.native_write_sequence, metadata.native_write_sequence);
 	image.metadata_read_sequence  = metadata.metadata_read_sequence;
@@ -1980,12 +2030,11 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	const auto write_sequence   = m_buffer_cache.WatchedWriteSequence(range.address, range.size);
 	bool       metadata_written = false;
 	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
-		std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
+		static_assert(std::tuple_size_v<BlitHelper::ClearColors> == TileManager::ColorClearSlots);
+		BlitHelper::ClearColors clears {};
 		uint32_t keys = 0;
 		for (uint32_t key = 0; key < clears.size(); key++) {
-			clears[key].aspectMask = vk::ImageAspectFlagBits::eColor;
-			if (DecodeColorClear(desc, static_cast<uint8_t>(key << 5u),
-			                     clears[key].clearValue.color)) {
+			if (DecodeColorClear(desc, static_cast<uint8_t>(key << 5u), clears[key])) {
 				keys |= 1u << key;
 			}
 		}
@@ -2010,8 +2059,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			const bool native_current = (image.usage.render_target || image.IsGpuModified()) &&
 			                            !image.IsBufferModified() && !image.IsCpuDirty();
 			// 2D-array attachment views select 2D layers or, of a volume, depth slices.
-			if (m_graphics.conditional_rendering_enabled &&
-			    count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
+			if (count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
 			    (image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
 			    (m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
 			     vk::FormatFeatureFlagBits::eColorAttachment) &&
@@ -2023,28 +2071,16 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				const bool expand = desc.type != BindingType::VideoOut;
 				const auto [buffer, offset] =
 				    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
-				const auto predicates = m_tiler.CheckColorClear(
+				const auto draws = m_tiler.CheckColorClear(
 				    {buffer->Handle(), offset, viewed.size}, slice_size, count, keys, expand);
 				for (uint32_t slice = 0; slice < count && expand; slice++) {
 					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys);
 				}
-				const auto command = m_scheduler.Current().Handle();
+				const auto command = m_scheduler.Current().PipelineHandle("color clear");
 				const auto area    = BeginColorRendering(image, view.format, view.base_level,
 				                                         image_first, count, nullptr, command);
-				vk::ClearRect rect {.rect = area, .layerCount = 1};
-				for (uint32_t slice = 0; slice < count; slice++) {
-					rect.baseArrayLayer = slice;
-					for (uint32_t key = 0; key < clears.size(); key++) {
-						if ((keys & (1u << key)) != 0) {
-							const vk::ConditionalRenderingBeginInfoEXT predicate {
-							    .buffer = predicates,
-							    .offset = (slice * clears.size() + key) * sizeof(uint32_t)};
-							command.beginConditionalRenderingEXT(&predicate);
-							command.clearAttachments(1, &clears[key], 1, &rect);
-							command.endConditionalRenderingEXT();
-						}
-					}
-				}
+				m_blit_helper.ClearLayers(command, view.format, image.info.samples, area, clears,
+				                          draws, count);
 				command.endRendering();
 				CommitGpuWrite(image);
 				// The next writer of the metadata need not submit early for this reader.
@@ -2080,6 +2116,14 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	auto clear_use = MetadataOwnership::ClearUse::ImageOnly;
 	// The rule before ownership could lapse would have expanded the keys.
 	bool lapsed_owner = false;
+	// A shader that writes the image through this descriptor also writes its keys: the hardware
+	// leaves none of the clear behind. Guest memory must not either, or a later pass over it that
+	// is no write (its buffer was evicted, a written V# merely covers it) reads the old clear as a
+	// new one and wipes what the shader wrote (Saros: a distance volume cleared to zero turned
+	// rooms black, a cleared fog volume lost its fog).
+	const bool storage = desc.type == BindingType::Storage;
+	// The clear is in the image already; only its keys are still in guest memory.
+	bool applied = false;
 	{
 		std::scoped_lock lock {m_lock};
 		auto&            image = m_slot_images[id];
@@ -2094,13 +2138,16 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		}
 		lapsed_owner = image.usage.render_target && covers(image.lapsed_target_metadata);
 		clear_use    = MetadataOwnership::Decide(
-		    desc.type == BindingType::RenderTarget,
+		    desc.type == BindingType::RenderTarget || storage,
 		    image.usage.render_target && covers(image.target_metadata), lapsed_owner, gpu_written);
 		// A clear applied without expanding its keys stays applied until the metadata changes.
 		if (!metadata_written && image.metadata_read_sequence != 0 &&
 		    (image.native_write_sequence > image.metadata_read_sequence ||
 		     covers(image.unexpanded_clear))) {
-			return;
+			if (!storage || !covers(image.unexpanded_clear)) {
+				return;
+			}
+			applied = true;
 		}
 		image.metadata_read_sequence = ++m_event_sequence;
 		image.unexpanded_clear       = {};
@@ -2115,7 +2162,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		if (code == DccConstant::Key && !volume_texture &&
 		    desc.info.metadata.kind == ImageMetadataKind::Dcc) {
 			// Decompressing writes the slice's data and keys in guest memory.
-			if (clear_use == MetadataOwnership::ClearUse::Expand) {
+			if (clear_use == MetadataOwnership::ClearUse::Expand && !storage) {
 				ExpandDccConstantSlice(id, desc, address, slice_size, first + slice);
 			} else if (lapsed_owner) {
 				MetadataOwnership::DeclinedCount().fetch_add(1, std::memory_order_relaxed);
@@ -2149,7 +2196,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			unexpanded = true;
 			continue;
 		}
-		{
+		if (!applied) {
 			std::scoped_lock lock {m_lock};
 			const auto& image = m_slot_images[id];
 			const bool depth = image.info.IsDepth();
@@ -2831,6 +2878,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	image.MarkGpuModified();
 	image.buffer_written        = false;
 	image.buffer_written_range  = {};
+	image.buffer_covered        = false;
 	image.native_write_sequence = ++m_event_sequence;
 }
 
@@ -3304,6 +3352,23 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool held, MemoryReclaim::Rul
 	// The bytes buffer writes produced since the image's last native write are newer than the
 	// image there (Image::buffer_written): only the rest of the image lands in guest memory.
 	const auto kept = image.BufferWrittenRange();
+	// A block-compressed image is written through uncompressed images of its blocks, created from
+	// whatever holds the memory: a buffer with older bytes would bring those back (Saros copies
+	// virtual-texture tiles into 9928x9928 pools; after a collection the face and the weapon showed
+	// tiles of other textures, after a respawn the whole suit). The same holds for the uncompressed
+	// image of a pool's blocks, whichever of the two is written back, and a written V# that merely
+	// covers the pool does not change that. A buffer over a transient target may hold what the
+	// title put there since, and keeps it.
+	if (IsBlockPool(image.info)) {
+		m_buffer_cache.TakeImageWriteBack(download.buffer->Handle(), download.offset, range, kept);
+	}
+	if (!image.buffer_covered) {
+		// Bytes the GPU wrote into a buffer before the image was rendered are older than the
+		// image: the buffer's download must not store them over the image's later (Saros lost
+		// 256 KiB of a lighting volume that way, and rocks and suit turned dark). With a written
+		// V# over the image since, the buffer may hold newer ones.
+		m_buffer_cache.SupersedeGpuWrites(range, kept);
+	}
 	{
 		const auto kept_begin =
 		    kept.size == 0 ? range.End() : std::clamp(kept.address, range.address, range.End());
@@ -3412,7 +3477,11 @@ void TextureCache::PrepareGpuBufferWrite(uint64_t address, uint64_t size,
 		// A conservative range (the extent of a written storage V#) that covers an image says
 		// nothing about which of its bytes the shader writes: written V#s of Saros cover
 		// GPU-written images 7,000-10,000 times a second, and they do not refresh the image.
-		if (!image.IsGpuModified() || (covered && extent == BufferWriteExtent::Conservative)) {
+		if (covered && extent == BufferWriteExtent::Conservative) {
+			image.buffer_covered = true;
+			continue;
+		}
+		if (!image.IsGpuModified()) {
 			continue;
 		}
 		// The image holds its rendered contents only while no buffer write overlaps them; one
@@ -3623,7 +3692,10 @@ bool TextureCache::ClearMetaByWrite(uint64_t address, uint64_t size) {
 	found->second.clear_mask.set();
 	// A consumed clear leaves the memory untouched: the next native depth pass writes it again.
 	m_expanded_htiles.Forget(address, size);
-	return true;
+	// A larger write is not the clear of this surface alone: the guest may have reused the memory,
+	// e.g. for the DCC keys of a color target (Saros: 0x14000 bytes where the HTile of a depth
+	// target took 0x8000 before). It must land, or that target shows what was in its memory.
+	return found->second.size == 0 || size == found->second.size;
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
@@ -3683,6 +3755,7 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	ForgetWrittenBack(address, size, false);
+	m_block_pools.erase(m_block_pools.lower_bound(address), m_block_pools.lower_bound(address + size));
 	m_expanded_htiles.Forget(address, size);
 	m_memory_writers.Forget(address, size);
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),

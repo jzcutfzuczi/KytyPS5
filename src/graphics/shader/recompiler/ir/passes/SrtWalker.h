@@ -82,6 +82,11 @@ struct SrtRuntime {
 	// Optional: how many bytes from an address on are mapped guest memory (at most `size`).
 	// Without it every GPU-selected candidate counts as mapped.
 	uint64_t (*mapped_range_size)(uint64_t address, uint64_t size) = nullptr;
+	// Optional, set together: whether a range holds no GPU write missing from its backing (asked
+	// on the walking thread), and a read of such a range's backing that any thread may do. A large
+	// table is then compared with its last contents on several threads.
+	bool (*backing_current)(uint64_t address, uint64_t size)          = nullptr;
+	bool (*read_backing)(uint64_t address, void* data, uint64_t size) = nullptr;
 	// A walk ahead of the commands that may still write its guest data (ResourceLookahead):
 	// MaterializeResources reports none of its failures, the caller counts them.
 	bool speculative = false;

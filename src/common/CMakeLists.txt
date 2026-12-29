@@ -57,3 +57,9 @@ set(check_headers ${CMAKE_CURRENT_SOURCE_DIR})
 
 clang_tidy_check(common "" "${check_headers}" "${inc_headers}")
 include_what_you_use(common "${inc_headers}")
+
+if(NOT KYTY_CLANG_CL)
+	# Recoverable fatal errors are exceptions; the MinGW flags turn them off.
+	set_source_files_properties(assert.cpp "${CMAKE_CURRENT_SOURCE_DIR}/assert.cpp"
+		PROPERTIES COMPILE_OPTIONS "-fexceptions")
+endif()

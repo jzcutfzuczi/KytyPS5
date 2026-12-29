@@ -19,8 +19,17 @@ void TestTrinityStackInstruction() {
             !result.program.info.shared_int64_atomics,
         "unused stack results discarded LDS writes or selected 64-bit atomics");
   Check(SpirvInstructionOpcodeCount(result.spirv, 54u) == 2 &&
-            SpirvInstructionOpcodeCount(result.spirv, 246u) == 1,
-        "Trinity stack calls duplicated the function or unrolled its eight pushes");
+            SpirvInstructionOpcodeCount(result.spirv, 246u) == 0,
+        "Trinity stack calls duplicated the function or push in a loop");
+  // OpConstant words: the step limit and the end-of-walk node it returns.
+  const auto constant = [&](uint32_t value) {
+    for (size_t at = 5; at < result.spirv.size(); at += result.spirv[at] >> 16u) {
+      if (result.spirv[at] == ((4u << 16u) | 43u) && result.spirv[at + 3] == value) return true;
+    }
+    return false;
+  };
+  Check(constant(4096u) && constant(0xfffffffeu),
+        "a stack that never empties does not end the walk");
   CheckSpirvBinaryValidates(result.spirv);
   compute.lds_storage = true;
   CheckSpirvBinaryValidates(RecompileForTest(code, options).spirv);
@@ -62,9 +71,9 @@ void TestTrinityBvhInstruction() {
   Check(CountSourceOccurrences(result.ir_dump, " = Bvh8Intersect ") == 1,
         "Trinity BVH8 result and ray writes duplicated the intersection");
   CheckSpirvBinaryValidates(result.spirv);
-  Check(SpirvInstructionOpcodeCount(result.spirv, 54u) == 6 &&
-            SpirvInstructionOpcodeCount(result.spirv, 246u) == 1,
-        "Trinity BVH8 duplicated helpers or unrolled its four-child loop");
+  Check(SpirvInstructionOpcodeCount(result.spirv, 54u) == 5 &&
+            SpirvInstructionOpcodeCount(result.spirv, 246u) == 0,
+        "Trinity BVH8 duplicated helpers or tests its children in a loop");
   CheckSpirvBinaryValidates(RecompileForTest(code, MakeCompileOptions(ShaderType::Pixel)).spirv);
   for (const auto words : {std::array{0xf1949f05u, 0x40010000u, 0x0a030201u, 0x0000040du},
                            std::array{0xf1949f05u, 0x0001f700u, 0x0a030201u, 0x0000040du},

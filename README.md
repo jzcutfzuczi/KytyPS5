@@ -1,5 +1,13 @@
 # KytyPS5 — Saros Experimental Fork
 
+> **Community test build.** This is a fork of [CarRamRod-963/KytyPS5](https://github.com/CarRamRod-963/KytyPS5) `saros-v0.1.26` with extra changes for Saros: PS5 Pro mode with FSR 4.1.2 and ray tracing, FSR frame generation, faster rendering, picture and crash fixes, and all settings in the launcher.
+>
+> - What is new and what is still broken: [CHANGELOG-COMMUNITY.md](CHANGELOG-COMMUNITY.md)
+> - How to build it: [BUILD-COMMUNITY.md](BUILD-COMMUNITY.md)
+> - Tested only on an RX 9070 XT with Windows 11. Expect bugs, and please do not report them to the projects this fork is based on.
+>
+> Everything below is the original README of the Saros fork.
+
 An unofficial experimental fork of [KytyPS5](https://github.com/KytyPS5/KytyPS5), focused on performance, stability, and rendering correctness for **Saros** (`PPSA07631`, game version `01.005.002`).
 
 > **Note:** This is an independent fork and is not affiliated with the upstream `KytyPS5` project. Please report issues, logs, and test results in this repository's [Issues](../../issues) tab, not upstream.

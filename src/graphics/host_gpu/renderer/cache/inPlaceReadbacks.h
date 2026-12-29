@@ -24,6 +24,16 @@ struct Sample {
 	int64_t  copy_ns     = 0; // Recording a GPU copy, submitting it, waiting, reading host memory.
 };
 
+// How many of the first probe's sizes a second probe measures again: it leaves out the largest ones
+// whose reads took over four times as long as a GPU copy, and takes the first probe's times for them.
+[[nodiscard]] inline size_t SizesToConfirm(std::span<const Sample> first) {
+	auto count = first.size();
+	while (count != 0 && first[count - 1].in_place_ns / 4 > first[count - 1].copy_ns) {
+		count--;
+	}
+	return count;
+}
+
 struct Decision {
 	// The largest readback read in place; 0 = none (every readback is a GPU copy).
 	uint64_t    max_bytes = 0;

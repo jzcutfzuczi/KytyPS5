@@ -545,6 +545,8 @@ private:
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                     m_graphics_bindings;
+	// Memory the current dispatch may store to through the page table (CacheDmaBases).
+	std::vector<GuestRange> m_stores_behind;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;

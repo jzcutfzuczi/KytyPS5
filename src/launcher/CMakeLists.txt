@@ -21,8 +21,14 @@ add_executable(launcher WIN32
 )
 
 
+# Encrypted cheat files: Windows brings AES itself.
+if(WIN32)
+	set(launcher_crypto bcrypt)
+else()
+	set(launcher_crypto FFmpeg::ffmpeg)
+endif()
 target_link_libraries(launcher Qt6::Concurrent Qt6::Network Qt6::Widgets Vulkan::Headers SDL3::SDL3-static
-	LibAtrac9 kyty_git_version common FFmpeg::ffmpeg)
+	LibAtrac9 kyty_git_version common ${launcher_crypto})
 if(LINUX)
 	find_package(Qt6 COMPONENTS DBus REQUIRED)
 	target_link_libraries(launcher Qt6::DBus)
@@ -53,7 +59,7 @@ add_executable(launcher_cheat_tests EXCLUDE_FROM_ALL
 	src/cheatFile.cpp
 	src/cheatRepository.cpp
 )
-target_link_libraries(launcher_cheat_tests Qt6::Network FFmpeg::ffmpeg kyty_test_gtest)
+target_link_libraries(launcher_cheat_tests Qt6::Network ${launcher_crypto} kyty_test_gtest)
 target_include_directories(launcher_cheat_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(launcher_cheat_tests PROPERTIES AUTOMOC ON)
 
@@ -62,6 +68,7 @@ add_executable(launcher_configuration_tests EXCLUDE_FROM_ALL
 	include/configuration.h
 	include/settingsLocation.h
 	src/configuration.cpp
+	src/gameTuning.cpp
 	src/settingsLocation.cpp
 )
 target_link_libraries(launcher_configuration_tests Qt6::Gui common kyty_test_gtest)
@@ -84,7 +91,11 @@ add_custom_target(stage_updater
 		$<TARGET_FILE_DIR:launcher>/$<TARGET_FILE_NAME:kyty_updater>
 	DEPENDS kyty_updater
 	VERBATIM)
-add_dependencies(launcher kyty_emulator stage_updater)
+option(KYTY_LAUNCHER_WITH_EMULATOR "Build the emulator along with the launcher" ON)
+if(KYTY_LAUNCHER_WITH_EMULATOR)
+	add_dependencies(launcher kyty_emulator)
+endif()
+add_dependencies(launcher stage_updater)
 
 if(KYTY_CLANG_CL)
 	add_custom_command(TARGET launcher POST_BUILD

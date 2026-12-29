@@ -50,6 +50,11 @@ inline constexpr vk::BufferUsageFlags AllFlags =
 //   Probed  Read, and watched again for a while to find out whether shaders still read it.
 enum class BdaUse : uint8_t { Unread, Read, Probed };
 
+// Whether the host can read a device buffer in place, and where such a buffer lies: in
+// device-local memory the host can map, or in cached host memory, which the host reads fast and
+// the GPU reaches over the bus.
+enum class HostAccess : uint8_t { None, Window, Memory };
+
 class Buffer {
 public:
 	// A host-readable device buffer is placed in device-local memory the host can map (resizable
@@ -57,7 +62,7 @@ public:
 	// falls back to ordinary device-local memory otherwise (IsHostReadable() tells which).
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
-	       bool host_readable = false, MemoryReclaim::Rule rule = MemoryReclaim::Rule::Any);
+	       HostAccess host_access = HostAccess::None, MemoryReclaim::Rule rule = MemoryReclaim::Rule::Any);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -68,6 +73,10 @@ public:
 	// A device-local buffer the host can read in place (see the constructor).
 	[[nodiscard]] bool IsHostReadable() const noexcept {
 		return m_usage == MemoryUsage::DeviceLocal && !m_mapped.empty();
+	}
+	// It lies in cached host memory (HostAccess::Memory).
+	[[nodiscard]] bool IsInHostMemory() const noexcept {
+		return m_host_access == HostAccess::Memory;
 	}
 	// Copies `size` bytes at `offset` of a host-readable buffer into `destination`. The caller
 	// waited for the GPU writes it reads. Device memory read through the mapping is uncached and
@@ -147,6 +156,8 @@ private:
 	VmaAllocation                 m_allocation = nullptr;
 	MemoryPriority::Object*       m_memory         = nullptr;
 	uint64_t                      m_size;
+	// What the buffer got; other than None it is counted in the budget of its kind.
+	HostAccess                    m_host_access = HostAccess::None;
 	uint32_t                      m_directory_handle = UINT32_MAX;
 	bool                          m_coherent = false;
 	bool                          m_host_placed = false; // Device memory had no room for it.

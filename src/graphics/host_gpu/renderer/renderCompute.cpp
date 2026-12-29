@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/presenter.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -247,8 +248,12 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 }
 
 // Global loads read pages without a buffer as zero. Cache the 32 KiB after each base the shader
-// takes from user data or scalar loads before the dispatch reads it.
-static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
+// takes from user data or scalar loads before the dispatch reads it. Returns whether the dispatch
+// may store through the page table outside the memory cached here as written, anywhere;
+// `stores_behind` takes the memory behind the blocks cut here, which it may reach as well.
+static bool CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage,
+                          std::vector<GuestRange>& stores_behind) {
+	stores_behind.clear();
 	const auto back = [&context](uint32_t low, uint32_t high) {
 		const auto base = low | uint64_t {high} << 32u;
 		for (uint64_t index = 0; index <= 2; ++index) {
@@ -261,6 +266,36 @@ static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stag
 	const auto& user = stage.resources->user_data;
 	for (const auto [low, high]: info.address_bases) back(flat[low], flat[high]);
 	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
+	// Memory behind an assembled V#. Its extent is known only to the shader; nothing records the
+	// stores, so the mapped part of a block after the base counts as written: guest reads and
+	// indirect arguments then take the GPU's bytes, and no upload of older guest bytes lands on
+	// them. The range takes the guest's stores first, so its other bytes stay right.
+	bool       stored     = false;
+	const auto back_block = [&](uint32_t low, uint32_t high, bool stores) {
+		constexpr uint64_t Block = uint64_t {32} << 20u;
+		// The shaders that assemble V#s for stores build acceleration structures: one object from
+		// its base on, never a second one far behind it.
+		constexpr uint64_t Reach = uint64_t {512} << 20u;
+		const auto         base  = low | uint64_t {high & 0xffffu} << 32u;
+		if (!context.IsMapped(base, 1)) return;
+		const auto size = Libs::LibKernel::Memory::MappedRangeSize(base, Block);
+		if (size == 0) return;
+		auto& cache = context.GetBufferCache();
+		(void)cache.FindBuffer(base, static_cast<uint32_t>(size), true);
+		if (stores) (void)cache.ObtainBuffer(base, size, true);
+		stored |= stores;
+		if (stores && size == Block) {
+			const auto reach = Libs::LibKernel::Memory::MappedRangeSize(base, Reach);
+			if (reach > size) stores_behind.push_back({base + size, reach - size});
+		}
+	};
+	for (const auto [low, high, stores]: info.assembled_bases) {
+		back_block(flat[low], flat[high], stores != 0);
+	}
+	for (const auto [low, high, stores]: info.user_assembled_bases) {
+		back_block(user[low], user[high], stores != 0);
+	}
+	return stage.program->has_address_writes && (info.unlisted_address_writes || !stored);
 }
 
 // Recognized traversals trace the mirror of the TLAS whose header address the shader loads from
@@ -395,6 +430,33 @@ static bool DispatchMayWriteMemory(const ShaderRecompiler::IR::CompiledShaderInf
 	       });
 }
 
+// Keeps the scene of a flipped surface that the dispatch blends another image of its size into.
+template <typename Stage>
+static void CaptureSceneBefore(CommandBuffer& buffer, const Stage& stage) {
+	const auto& images = stage.program->info.images;
+	const auto  decode = [&](size_t i) {
+		return DecodeNativeDescriptor<ShaderTextureResource>(stage.resources->images[i]);
+	};
+	for (size_t i = 0; i < images.size(); i++) {
+		if (images[i].resource_class != ShaderRecompiler::IR::ImageResourceClass::Storage ||
+		    !images[i].written) {
+			continue;
+		}
+		const auto target = decode(i);
+		if (!Presenter::TakesScene(target.Base40())) {
+			continue;
+		}
+		for (size_t j = 0; j < images.size(); j++) {
+			const auto source = decode(j);
+			if (j != i && source.Base40() != target.Base40() &&
+			    source.Width5() == target.Width5() && source.Height5() == target.Height5()) {
+				Presenter::CaptureScene(buffer);
+				return;
+			}
+		}
+	}
+}
+
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool                                        async_compute,
@@ -493,6 +555,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	buffer.EndRendering();
+	if (!async_compute) {
+		CaptureSceneBefore(buffer, input_info.stage);
+	}
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -501,10 +566,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
 	}
 	PreparedBindings* descriptor_stage = &bindings;
-	CacheDmaBases(m_context, input_info.stage);
+	const bool stores_elsewhere = CacheDmaBases(m_context, input_info.stage, m_stores_behind);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.ReadsMemoryByAddress()) {
-		m_context.PrepareBda(program.has_address_writes);
+		m_context.PrepareBda(stores_elsewhere, m_stores_behind);
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	if (program.info.uses_image_heap) {
@@ -656,15 +721,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) return;
 	buffer.EndRendering();
+	if (!async_compute) {
+		CaptureSceneBefore(buffer, input_info.stage);
+	}
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
-	CacheDmaBases(m_context, input_info.stage);
+	const bool stores_elsewhere = CacheDmaBases(m_context, input_info.stage, m_stores_behind);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	const auto& program = *input_info.stage.program;
 	if (program.info.ReadsMemoryByAddress()) {
-		m_context.PrepareBda(program.has_address_writes);
+		m_context.PrepareBda(stores_elsewhere, m_stores_behind);
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	BindSharedMemory(m_context, input_info, bindings, args_addr);

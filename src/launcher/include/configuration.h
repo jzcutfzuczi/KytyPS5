@@ -73,6 +73,9 @@ public:
 	static constexpr int DEFAULT_CONSOLE_LANGUAGE = 1;
 	static constexpr int MAX_CONSOLE_LANGUAGE     = 30;
 
+	// Generated frames need a finer clock than 60 Hz to be shown evenly.
+	static constexpr int FRAME_GENERATION_VBLANK = 240;
+
 	static constexpr int MIN_SCREEN_SIZE = 320;
 	static constexpr int MAX_SCREEN_SIZE = 16384;
 
@@ -86,6 +89,10 @@ public:
 
 	enum class PssrUpscaler { Linear, DLSS, FSR };
 	Q_ENUM(PssrUpscaler)
+
+	// How large Saros renders in PS5 Pro mode (GameTuning::EngineIni).
+	enum class RenderQuality { Original, Balanced, Performance };
+	Q_ENUM(RenderQuality)
 
 	enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 	Q_ENUM(AudioOutput)
@@ -194,6 +201,9 @@ public:
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
 	QString                dlss_folder;
 	QString                fsr_folder;
+	bool                   frame_generation            = false;
+	RenderQuality          render_quality              = RenderQuality::Original;
+	bool                   sharp_shadows               = false;
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
 	QStringList host_input_mapping;
@@ -266,6 +276,9 @@ public:
 		pssr_upscaler               = other.pssr_upscaler;
 		dlss_folder                 = other.dlss_folder;
 		fsr_folder                  = other.fsr_folder;
+		frame_generation            = other.frame_generation;
+		render_quality              = other.render_quality;
+		sharp_shadows               = other.sharp_shadows;
 		amd_cpu_enabled             = other.amd_cpu_enabled;
 		guest_tsc_enabled           = other.guest_tsc_enabled;
 		host_input_mapping = other.host_input_mapping;

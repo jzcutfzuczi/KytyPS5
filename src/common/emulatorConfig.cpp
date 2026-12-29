@@ -141,6 +141,10 @@ const std::filesystem::path& GetFsrFolder() {
 	return g_config->fsr_folder;
 }
 
+bool FrameGenerationEnabled() {
+	return g_config->frame_generation_enabled;
+}
+
 bool AmdCpuEnabled() {
 	return g_config->amd_cpu_enabled;
 }
@@ -247,6 +251,14 @@ bool SkipPendingDrawsEnabled() {
 
 uint32_t LookaheadThreads() {
 	return g_config->lookahead_threads;
+}
+
+uint32_t MappedBufferLimitMiB() {
+	return g_config->mapped_buffer_limit_mib;
+}
+
+ReadbackBuffers GetReadbackBuffers() {
+	return g_config->readback_buffers;
 }
 
 uint32_t PrepareThreads() {

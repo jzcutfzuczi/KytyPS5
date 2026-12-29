@@ -1,0 +1,70 @@
+#version 450 core
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Frame generation guesses what comes into view at the borders of a panning picture, and its
+// guesses there include blocks of content from elsewhere (white blocks of a bright cave exit on
+// dark rock). A generated frame lies between two flips: a pixel in the border strip is limited to
+// the colors both have around it. One flip alone is not enough: in a fast pan its bright edges
+// have moved on already. The limit fades out toward the inside, so it leaves no seam.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D flip;
+layout(binding = 1) uniform texture2D generated;
+layout(binding = 2) writeonly uniform image2D destination;
+// The previous flip, one packed color a pixel; only its border is kept.
+layout(std430, binding = 3) buffer History {
+	uint history[];
+};
+layout(push_constant) uniform Parameters {
+	ivec2 offset;
+	ivec2 size;
+	ivec2 extent;
+	int   border;
+	int   store; // Keep the flip for the next generated frame instead.
+} parameters;
+
+const int   Radius    = 3;
+const int   Step      = 4;
+const float Tolerance = 0.03;
+
+uint Pack(vec3 color) {
+	uvec3 bits = uvec3(clamp(color, 0.0, 1.0) * 1023.0 + 0.5);
+	return bits.r | (bits.g << 10u) | (bits.b << 20u);
+}
+
+vec3 Unpack(uint bits) {
+	return vec3(uvec3(bits, bits >> 10u, bits >> 20u) & 1023u) / 1023.0;
+}
+
+int FromEdge(ivec2 coordinate) {
+	ivec2 far = parameters.extent - 1 - coordinate;
+	return min(min(coordinate.x, coordinate.y), min(far.x, far.y));
+}
+
+void main() {
+	if (any(greaterThanEqual(ivec2(gl_GlobalInvocationID.xy), parameters.size))) return;
+	ivec2 coordinate = parameters.offset + ivec2(gl_GlobalInvocationID.xy);
+	if (parameters.store != 0) {
+		history[coordinate.y * parameters.extent.x + coordinate.x] =
+		    Pack(texelFetch(flip, coordinate, 0).rgb);
+		return;
+	}
+	vec4 color = texelFetch(generated, coordinate, 0);
+	vec3 low   = vec3(1.0);
+	vec3 high  = vec3(0.0);
+	for (int y = -Radius; y <= Radius; ++y) {
+		for (int x = -Radius; x <= Radius; ++x) {
+			ivec2 near = clamp(coordinate + ivec2(x, y) * Step, ivec2(0), parameters.extent - 1);
+			vec3  seen = texelFetch(flip, near, 0).rgb;
+			vec3  past = Unpack(history[near.y * parameters.extent.x + near.x]);
+			low        = min(low, min(seen, past));
+			high       = max(high, max(seen, past));
+		}
+	}
+	float fade      = smoothstep(float(parameters.border) * 0.6, float(parameters.border),
+	                             float(FromEdge(coordinate)));
+	float tolerance = mix(Tolerance, 1.0, fade);
+	vec3  limited   = clamp(color.rgb, low - tolerance, high + tolerance);
+	if (limited != color.rgb) {
+		imageStore(destination, coordinate, vec4(limited, color.a));
+	}
+}

@@ -319,6 +319,9 @@ public:
 	// PrepareGpuBufferWrite): its memory may hold newer bytes than the image.
 	bool       buffer_written = false;
 	GuestRange buffer_written_range {};
+	// A written storage V# covered the image since its last native write: buffers over its memory
+	// may hold newer bytes, though nothing says which (TextureCache::PrepareGpuBufferWrite).
+	bool       buffer_covered = false;
 
 private:
 	friend struct ImageTestAccess;
@@ -337,7 +340,6 @@ private:
 		uint32_t                layer_count = 0;
 		vk::Format              format      = vk::Format::eUndefined;
 		std::unique_ptr<Image>  image;
-		std::unique_ptr<Buffer> staging;
 		// The copy holds this image's values of its layers.
 		bool current = false;
 		// The copy holds values this image does not have yet.
@@ -350,7 +352,7 @@ private:
 		}
 	};
 	[[nodiscard]] vk::ImageView FindBlockLayerCopyView(const ImageViewInfo& view);
-	// Copies a copy's layers between it and this image through its staging buffer.
+	// Copies a copy's layers between it and this image.
 	void CopyBlockLayers(BlockLayerCopy& copy, bool to_copy);
 	// Copies the copies a shader wrote back into this image.
 	void ReturnBlockLayerCopies();

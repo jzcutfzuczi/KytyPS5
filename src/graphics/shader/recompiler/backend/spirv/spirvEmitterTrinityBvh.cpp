@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
@@ -17,7 +18,7 @@ struct Bvh8Emitter {
 	EmitterState& s;
 	const uint32_t u = TypeU32(s), f = TypeF32(s), b = TypeBool(s), w = TypeU64(s);
 	const uint32_t v4 = TypeU32Vector(s, 4), v3 = TypeF32Vector(s, 3);
-	uint32_t triangle_function = 0, boxes_function = 0, decompress_function = 0;
+	uint32_t triangle_function = 0, boxes_function = 0;
 
 	uint32_t C(uint32_t x) { return ConstantU32(s, x); }
 	uint32_t And(uint32_t x, uint32_t y) { return Binary(s, spv::OpBitwiseAnd, u, x, y); }
@@ -26,6 +27,9 @@ struct Bvh8Emitter {
 	uint32_t Sub(uint32_t x, uint32_t y) { return Binary(s, spv::OpISub, u, x, y); }
 	uint32_t Shl(uint32_t x, uint32_t n) { return Binary(s, spv::OpShiftLeftLogical, u, x, C(n)); }
 	uint32_t Shr(uint32_t x, uint32_t n) { return Binary(s, spv::OpShiftRightLogical, u, x, C(n)); }
+	uint32_t Field(uint32_t x, uint32_t offset, uint32_t width) {
+		return offset + width == 32 ? Shr(x, offset) : And(offset == 0 ? x : Shr(x, offset), C((1u << width) - 1));
+	}
 	uint32_t Eq(uint32_t x, uint32_t y) { return Binary(s, spv::OpIEqual, b, x, y); }
 	uint32_t Ne(uint32_t x, uint32_t y) { return Binary(s, spv::OpINotEqual, b, x, y); }
 	uint32_t Both(uint32_t x, uint32_t y) { return Binary(s, spv::OpLogicalAnd, b, x, y); }
@@ -168,30 +172,9 @@ struct Bvh8Emitter {
 		return Result(dst, transformed_org, transformed_dir, C(1));
 	}
 
-	void DefineDecompress();
 	void DefineBoxes();
 	void DefineIntersect();
 };
-
-void Bvh8Emitter::DefineDecompress() {
-	const auto a = Begin(decompress_function, "trinity_shared_exponent", f, std::array{u, u, b});
-	const auto exponent = a[0], packed = a[1], minimum = a[2];
-	const auto negative = Bit(packed, 17), mantissa = And(packed, C(0x1ffff));
-	const auto outward = Binary(s, spv::OpLogicalEqual, b, negative, minimum);
-	const auto nonzero = Ne(mantissa, C(0));
-	const auto highest = EmitGlsl<GLSLstd450FindUMsb, IR::Type::U32>(s, mantissa);
-	const auto shift = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, Sub(C(16), highest), exponent);
-	const auto decoded_exp = Choose(nonzero, Sub(exponent, shift),
-	    Choose(Both(outward, Binary(s, spv::OpUGreaterThan, b, exponent, C(17))), Sub(exponent, C(17)), C(0)));
-	// Zero mantissas take a separate result, but their unused shifts must still be defined.
-	const auto amount = Add(C(7), Choose(nonzero, shift, C(0)));
-	const auto trail = Choose(Both(outward, Ne(decoded_exp, C(255))),
-	    Sub(Binary(s, spv::OpShiftLeftLogical, u, C(1), amount), C(1)), C(0));
-	const auto fraction = Choose(nonzero,
-	    And(Or(Binary(s, spv::OpShiftLeftLogical, u, mantissa, amount), trail), C(0x7fffff)),
-	    Choose(outward, C(0x7fffff), C(0)));
-	End(Float(Or(Or(fraction, Shl(decoded_exp, 23)), Choose(negative, C(0x80000000), C(0)))));
-}
 
 void Bvh8Emitter::DefineBoxes() {
 	const auto result_type = s.builder.Type(spv::OpTypeStruct, v4, v4);
@@ -201,115 +184,118 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto flags = a[4], descriptor = a[5], extent = a[6];
 	const auto org = Unpack3(a[7]), inverse = Unpack3(a[8]);
 	const auto zero = ConstantF32Value(s, 0.0f), infinity = ConstantF32(s, 0x7f800000);
-	const auto packed = [&](uint32_t offset, uint32_t width) {
-		const auto word = Shr(offset, 5);
-		const auto next = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, Add(word, C(1)), C(15));
-		const auto pair = PackU64(s, Word(first, word), Word(first, next));
-		const auto bits = Binary(s, spv::OpShiftRightLogical, w, pair, And(offset, C(31)));
-		return And(Unary(s, spv::OpUConvert, u, bits), C((1u << width) - 1));
-	};
 	const auto format = Choose(compressed, C(0), Choose(full, C(1), C(2)));
-	const auto entry_label = s.current_label;
-	const auto header = s.builder.AllocateId(), body = s.builder.AllocateId();
-	const auto cont = s.builder.AllocateId(), merge = s.builder.AllocateId();
-	const auto initial_nodes = Make4(C(~0u), C(~0u), C(~0u), C(~0u));
-	const auto initial_keys = Make4(C(0x7f800000), C(0x7f800000), C(0x7f800000), C(0x7f800000));
-	const auto base = And(Word(first, C(0)), C(0x1fffffff));
-	s.builder.AddFunction(spv::OpBranch, header);
-	EmitLabel(s, header);
-	const auto child = s.builder.AllocateId(), prefix = s.builder.AllocateId();
-	const auto nodes = s.builder.AllocateId(), keys = s.builder.AllocateId();
-	const auto child_phi = s.builder.AddDeferredPhi(u, child, 2);
-	const auto prefix_phi = s.builder.AddDeferredPhi(u, prefix, 2);
-	const auto nodes_phi = s.builder.AddDeferredPhi(v4, nodes, 2);
-	const auto keys_phi = s.builder.AddDeferredPhi(v4, keys, 2);
-	const auto more = Binary(s, spv::OpULessThan, b, child, C(4));
-	s.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlDontUnrollMask);
-	s.builder.AddFunction(spv::OpBranchConditional, more, body, merge);
-	EmitLabel(s, body);
-	const auto child3 = Binary(s, spv::OpIMul, u, child, C(3));
-	const auto kind = packed(Add(C(29), child3), 3);
-	const auto direct_node = Word(first, child);
-	const auto node = Choose(compressed, Or(Shl(prefix, 3), kind), direct_node);
-	const auto child_flags = Choose(compressed,
-	    And(packed(Add(C(41), Shl(child, 2)), 4), Choose(Eq(child, C(3)), C(7), C(15))), C(0));
-	const auto step = Choose(Eq(kind, C(2)), C(4),
-	    Choose(Either(Either(Eq(kind, C(3)), Eq(kind, C(5))), Eq(kind, C(6))), C(2), C(1)));
-	const auto next_prefix = Add(prefix, step);
-	const auto bounds_type = s.builder.Type(spv::OpTypeStruct, v3, v3);
-	const auto box = EmitIndexSwitch(s, format, 3, bounds_type, [&](uint32_t encoding) {
-		std::array<uint32_t, 6> bounds;
+	// The four children, unrolled: fixed offsets let the driver load a node once and unpack a field
+	// in two or three instructions. Every traversal step runs this up to twice.
+	const auto children_type = s.builder.Type(spv::OpTypeStruct, v3, v3, v3, v3, v3, v3, v3, v3, v4, v4);
+	const auto children = EmitIndexSwitch(s, format, 3, children_type, [&](uint32_t encoding) {
+		std::array<Vec3, 8> bounds;
+		std::array<uint32_t, 4> nodes, child_flags;
+		child_flags.fill(C(0));
 		if (encoding == 0) {
-			const auto yz = Word(first, C(2));
-			const std::array exponents {Shr(Word(first, C(1)), 24), And(yz, C(255)), And(Shr(yz, 8), C(255))};
-			const auto stride = Binary(s, spv::OpIMul, u, child, C(108));
-			for (uint32_t component = 0; component < 6; ++component) {
-				const auto offset = Add(C(80 + component * 18), stride);
-				bounds[component] = Call(f, decompress_function,
-				    std::array{exponents[component % 3], packed(offset, 18), ConstantBool(s, component < 3)});
+			std::array<uint32_t, 16> words;
+			for (uint32_t i = 0; i < 16; ++i) words[i] = Word(first, C(i));
+			const auto bits = [&](uint32_t offset, uint32_t width) {
+				const auto word = offset / 32, shift = offset % 32;
+				if (shift + width <= 32) return Field(words[word], shift, width);
+				return And(Or(Shr(words[word], shift), Shl(words[word + 1], 32 - shift)), C((1u << width) - 1));
+			};
+			// A bound is a sign and 17 magnitude bits in units of 2^(exponent - 143). Minima round
+			// down and maxima up: a magnitude that rounds away from zero takes one unit more.
+			Vec3 up, down;
+			for (uint32_t axis = 0; axis < 3; ++axis) {
+				const auto exponent = EmitGlsl<GLSLstd450UMax, IR::Type::U32>(s, bits(56 + axis * 8, 8), C(17));
+				up[axis] = Float(Shl(Sub(exponent, C(16)), 23));
+				down[axis] = Unary(s, spv::OpFNegate, f, up[axis]);
 			}
-		} else if (encoding == 1) {
-			// A child's six bounds never cross the 16-word block boundary.
-			const auto low = Binary(s, spv::OpULessThan, b, child, C(2));
-			const auto block = BvhNode(s, Select(s, w, low, a[0], a[1]));
-			const auto start = And(Add(C(4), Binary(s, spv::OpIMul, u, child, C(6))), C(15));
-			for (uint32_t component = 0; component < 6; ++component)
-				bounds[component] = Float(Word(block, Add(start, C(component))));
+			auto prefix = bits(0, 29);
+			for (uint32_t child = 0; child < 4; ++child) {
+				const auto kind = bits(29 + child * 3, 3);
+				nodes[child] = Or(Shl(prefix, 3), kind);
+				child_flags[child] = bits(41 + child * 4, child == 3 ? 3 : 4);
+				prefix = Add(prefix, Choose(Eq(kind, C(2)), C(4),
+				    Choose(Either(Either(Eq(kind, C(3)), Eq(kind, C(5))), Eq(kind, C(6))), C(2), C(1))));
+				for (uint32_t component = 0; component < 6; ++component) {
+					const bool minimum = component < 3;
+					const auto packed = bits(80 + child * 108 + component * 18, 18);
+					const auto negative = Bit(packed, 17);
+					// ~m is -(m + 1).
+					const auto units = Binary(s, spv::OpBitwiseXor, u, And(packed, C(0x1ffff)),
+					    minimum ? Choose(negative, C(~0u), C(0)) : Choose(negative, C(0), C(~0u)));
+					bounds[child * 2 + component / 3][component % 3] = Fop(spv::OpFMul,
+					    Unary(s, spv::OpConvertSToF, f, units), (minimum ? up : down)[component % 3]);
+				}
+			}
 		} else {
-			for (uint32_t pair = 0; pair < 3; ++pair) {
-				const auto word = Add(C(4 + pair), child3);
-				const auto value = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s, Word(first, word));
-				bounds[pair * 2] = Extract(f, value, 0);
-				bounds[pair * 2 + 1] = Extract(f, value, 1);
+			for (uint32_t child = 0; child < 4; ++child) nodes[child] = Word(first, C(child));
+			if (encoding == 1) {
+				// A child's six bounds never cross the 16-word block boundary.
+				const auto second = BvhNode(s, a[1]);
+				for (uint32_t child = 0; child < 4; ++child)
+					for (uint32_t component = 0; component < 6; ++component)
+						bounds[child * 2 + component / 3][component % 3] = Float(Word(child < 2 ? first : second,
+						    C((4 + child * 6 + component) % 16)));
+			} else {
+				for (uint32_t child = 0; child < 4; ++child)
+					for (uint32_t pair = 0; pair < 3; ++pair) {
+						const auto value = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s,
+						    Word(first, C(4 + pair + child * 3)));
+						for (uint32_t half = 0; half < 2; ++half) {
+							const auto component = pair * 2 + half;
+							bounds[child * 2 + component / 3][component % 3] = Extract(f, value, half);
+						}
+					}
 			}
 		}
-		return Make(bounds_type, std::array{Make(v3, std::span(bounds).first(3)),
-		    Make(v3, std::span(bounds).last(3))});
+		std::array<uint32_t, 10> members;
+		for (uint32_t i = 0; i < 8; ++i) members[i] = Make(v3, bounds[i]);
+		members[8] = Make(v4, nodes);
+		members[9] = Make(v4, child_flags);
+		return Make(children_type, members);
 	});
-	const auto lo_bound = Unpack3(Extract(v3, box, 0)), hi_bound = Unpack3(Extract(v3, box, 1));
-	Vec3 near, far;
-	auto valid = Ne(And(child_flags, C(3)), C(3));
-	for (uint32_t axis = 0; axis < 3; ++axis) {
-		valid = Both(valid, Fcmp(spv::OpFOrdLessThanEqual, lo_bound[axis], hi_bound[axis]));
-		const auto lo = Fop(spv::OpFMul, Fop(spv::OpFSub, lo_bound[axis], org[axis]), inverse[axis]);
-		const auto hi = Fop(spv::OpFMul, Fop(spv::OpFSub, hi_bound[axis], org[axis]), inverse[axis]);
-		const auto forward = Fcmp(spv::OpFOrdGreaterThanEqual, inverse[axis], zero);
-		near[axis] = Select(s, f, forward, lo, hi);
-		far[axis] = Select(s, f, forward, hi, lo);
-	}
-	const auto entry = Max(Max(near[0], near[1]), near[2]);
-	const auto exit = Min(Min(far[0], far[1]), far[2]);
-	const auto exit_bits = Raw(Select(s, f, Fcmp(spv::OpFOrdEqual, exit, zero), zero, exit));
-	const auto grown = Float(EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s,
-	    Add(exit_bits, And(Shr(descriptor, 23), C(255))), C(0x7f800000)));
-	valid = Both(valid, Both(Fcmp(spv::OpFOrdGreaterThanEqual, exit, zero),
-	    Both(Fcmp(spv::OpFOrdLessThan, entry, extent), Fcmp(spv::OpFOrdLessThanEqual, entry, grown))));
-	const auto opaque = Both(Either(Bit(child_flags, 0), Bit(flags, 0)), Not(Bit(flags, 1)));
-	const auto nonopaque = Both(Either(Bit(child_flags, 1), Bit(flags, 1)), Not(Bit(flags, 0)));
-	const auto culled = Either(Either(Both(opaque, Bit(flags, 6)), Both(nonopaque, Bit(flags, 7))),
-	    Either(Both(Bit(child_flags, 2), Bit(flags, 8)), Both(Bit(child_flags, 3), Bit(flags, 9))));
-	valid = Both(valid, Not(culled));
+	const auto all_nodes = Extract(v4, children, 8), all_flags = Extract(v4, children, 9);
 	const auto heuristic = And(Shr(descriptor, 21), C(3));
-	auto key = Max(entry, zero);
-	key = Select(s, f, Eq(heuristic, C(1)), Unary(s, spv::OpFNegate, f, Fop(spv::OpFSub, exit, entry)), key);
-	key = Select(s, f, Eq(heuristic, C(2)), Fop(spv::OpFAdd, entry, exit), key);
-	const auto next_nodes = s.builder.AllocateId(), next_keys = s.builder.AllocateId();
-	s.builder.AddFunction(spv::OpVectorInsertDynamic, v4, next_nodes, nodes, Choose(valid, node, C(~0u)), child);
-	s.builder.AddFunction(spv::OpVectorInsertDynamic, v4, next_keys, keys, Raw(Select(s, f, valid, key, infinity)), child);
-	s.builder.AddFunction(spv::OpBranch, cont);
-	EmitLabel(s, cont);
-	const auto next_child = Add(child, C(1));
-	s.builder.AddFunction(spv::OpBranch, header);
-	s.builder.PatchDeferredPhi(child_phi, 0, C(0), entry_label);
-	s.builder.PatchDeferredPhi(child_phi, 1, next_child, cont);
-	s.builder.PatchDeferredPhi(prefix_phi, 0, base, entry_label);
-	s.builder.PatchDeferredPhi(prefix_phi, 1, next_prefix, cont);
-	s.builder.PatchDeferredPhi(nodes_phi, 0, initial_nodes, entry_label);
-	s.builder.PatchDeferredPhi(nodes_phi, 1, next_nodes, cont);
-	s.builder.PatchDeferredPhi(keys_phi, 0, initial_keys, entry_label);
-	s.builder.PatchDeferredPhi(keys_phi, 1, next_keys, cont);
-	EmitLabel(s, merge);
-	End(Make(result_type, std::array{nodes, keys}));
+	const auto grow = And(Shr(descriptor, 23), C(255));
+	const auto largest = Eq(heuristic, C(1)), midpoint = Eq(heuristic, C(2));
+	const auto force_opaque = Bit(flags, 0), force_nonopaque = Bit(flags, 1);
+	const auto cull_opaque = Bit(flags, 6), cull_nonopaque = Bit(flags, 7);
+	const auto cull_triangles = Bit(flags, 8), cull_procedural = Bit(flags, 9);
+	Vec3 forward;
+	for (uint32_t axis = 0; axis < 3; ++axis)
+		forward[axis] = Fcmp(spv::OpFOrdGreaterThanEqual, inverse[axis], zero);
+	std::array<uint32_t, 4> nodes, keys;
+	for (uint32_t child = 0; child < 4; ++child) {
+		const auto lo_bound = Unpack3(Extract(v3, children, child * 2));
+		const auto hi_bound = Unpack3(Extract(v3, children, child * 2 + 1));
+		const auto child_flags = Extract(u, all_flags, child);
+		Vec3 entries, exits;
+		auto valid = Ne(And(child_flags, C(3)), C(3));
+		for (uint32_t axis = 0; axis < 3; ++axis) {
+			valid = Both(valid, Fcmp(spv::OpFOrdLessThanEqual, lo_bound[axis], hi_bound[axis]));
+			const auto lo = Fop(spv::OpFMul, Fop(spv::OpFSub, lo_bound[axis], org[axis]), inverse[axis]);
+			const auto hi = Fop(spv::OpFMul, Fop(spv::OpFSub, hi_bound[axis], org[axis]), inverse[axis]);
+			entries[axis] = Select(s, f, forward[axis], lo, hi);
+			exits[axis] = Select(s, f, forward[axis], hi, lo);
+		}
+		const auto entry = Max(Max(entries[0], entries[1]), entries[2]);
+		const auto exit = Min(Min(exits[0], exits[1]), exits[2]);
+		const auto exit_bits = Raw(Select(s, f, Fcmp(spv::OpFOrdEqual, exit, zero), zero, exit));
+		const auto grown = Float(EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s,
+		    Add(exit_bits, grow), C(0x7f800000)));
+		valid = Both(valid, Both(Fcmp(spv::OpFOrdGreaterThanEqual, exit, zero),
+		    Both(Fcmp(spv::OpFOrdLessThan, entry, extent), Fcmp(spv::OpFOrdLessThanEqual, entry, grown))));
+		const auto opaque = Both(Either(Bit(child_flags, 0), force_opaque), Not(force_nonopaque));
+		const auto nonopaque = Both(Either(Bit(child_flags, 1), force_nonopaque), Not(force_opaque));
+		const auto culled = Either(Either(Both(opaque, cull_opaque), Both(nonopaque, cull_nonopaque)),
+		    Either(Both(Bit(child_flags, 2), cull_triangles), Both(Bit(child_flags, 3), cull_procedural)));
+		valid = Both(valid, Not(culled));
+		auto key = Max(entry, zero);
+		key = Select(s, f, largest, Unary(s, spv::OpFNegate, f, Fop(spv::OpFSub, exit, entry)), key);
+		key = Select(s, f, midpoint, Fop(spv::OpFAdd, entry, exit), key);
+		nodes[child] = Choose(valid, Extract(u, all_nodes, child), C(~0u));
+		keys[child] = Raw(Select(s, f, valid, key, infinity));
+	}
+	End(Make(result_type, std::array{Make(v4, nodes), Make(v4, keys)}));
 }
 
 void Bvh8Emitter::DefineIntersect() {
@@ -349,19 +335,26 @@ void Bvh8Emitter::DefineIntersect() {
 	valid = Both(valid, Not(Either(Either(Both(opaque, Bit(flags, 6)), Both(nonopaque, Bit(flags, 7))),
 	    Both(Bit(flags, 6), Bit(flags, 7)))));
 	const auto fetch_size = Select(s, w, full, ConstantU64(s, 128), ConstantU64(s, 64));
-	const auto fetch = [&](uint32_t at, uint32_t enabled) {
-		const auto end = Binary(s, spv::OpIAdd, w, at, fetch_size);
-		const auto in_bounds = Both(Binary(s, spv::OpULessThanEqual, b, end, limit),
-		    Binary(s, spv::OpULessThanEqual, b, end, ConstantU64(s, (uint64_t{1} << 48) - 1)));
-		return EmitValueOrDefaultIfCondition(s, Both(Both(valid, enabled), in_bounds), w,
-		    ConstantU64(s, 0), [&] { return GetBdaPointer(s, at); });
-	};
-	const auto first = fetch(address, ConstantBool(s, true));
 	const auto present = [&](uint32_t pointer) { return Ne(pointer, ConstantU64(s, 0)); };
+	const auto usable = [&](uint32_t at) {
+		const auto end = Binary(s, spv::OpIAdd, w, at, fetch_size);
+		return Both(valid, Both(Binary(s, spv::OpULessThanEqual, b, end, limit),
+		    Binary(s, spv::OpULessThanEqual, b, end, ConstantU64(s, (uint64_t{1} << 48) - 1))));
+	};
+	const auto first = EmitValueOrDefaultIfCondition(s, usable(address), w, ConstantU64(s, 0),
+	    [&] { return GetBdaPointer(s, address); });
+	// The pointer to `at` + `offset`, given that of `at`: only another page needs its own lookup.
+	const auto follow = [&](uint32_t at, uint32_t pointer, uint32_t offset, uint32_t enabled) {
+		const auto next = Binary(s, spv::OpIAdd, w, at, offset);
+		const auto same = Eq(And(Binary(s, spv::OpBitwiseXor, u, Unary(s, spv::OpUConvert, u, at),
+		    Unary(s, spv::OpUConvert, u, next)), C(~(static_cast<uint32_t>(BufferCache::CACHING_PAGESIZE) - 1u))), C(0));
+		const auto entries = Select(s, w, Both(enabled, present(pointer)),
+		    Binary(s, spv::OpIAdd, w, pointer, offset), ConstantU64(s, 0));
+		return EmitValueOrDefaultIfCondition(s, Both(enabled, Not(same)), w, entries,
+		    [&] { return GetBdaPointer(s, next); });
+	};
 	const auto tail = [&](uint32_t at, uint32_t pointer) {
-		return EmitValueOrDefaultIfCondition(s, Both(full, present(pointer)), w, ConstantU64(s, 0), [&] {
-			return GetBdaPointer(s, Binary(s, spv::OpIAdd, w, at, ConstantU64(s, 64)));
-		});
+		return follow(at, pointer, ConstantU64(s, 64), Both(full, present(pointer)));
 	};
 	const auto second = tail(address, first);
 	const auto available = Both(present(first), Either(Not(full), present(second)));
@@ -379,7 +372,7 @@ void Bvh8Emitter::DefineIntersect() {
 	});
 	const auto result = EmitValueOrDefaultIfCondition(s, Both(Not(instance), valid), result_type, value, [&] {
 		const auto second_address = Binary(s, spv::OpIAdd, w, address, fetch_size);
-		const auto next_first = fetch(second_address, big);
+		const auto next_first = follow(address, first, fetch_size, Both(big, usable(second_address)));
 		const auto next_second = tail(second_address, next_first);
 		const auto next_available = Both(present(next_first), Either(Not(full), present(next_second)));
 		const auto triangles = EmitValueOrDefaultIfCondition(s, triangle, result_type, default_result, [&] {
@@ -405,7 +398,7 @@ void Bvh8Emitter::DefineIntersect() {
 			const auto slot_type = s.builder.Type(spv::OpTypeStruct, v4, v4);
 			const auto miss = Make(slot_type, std::array{Make4(C(~0u), C(~0u), C(~0u), C(~0u)),
 			    Make4(C(0x7f800000), C(0x7f800000), C(0x7f800000), C(0x7f800000))});
-			std::array<uint32_t, 8> keys;
+			std::array<uint32_t, 8> distances;
 			Vec3 inverse;
 			for (uint32_t i = 0; i < 3; ++i)
 				inverse[i] = Fop(spv::OpFDiv, ConstantF32Value(s, 1.0f), dir[i]);
@@ -420,7 +413,7 @@ void Bvh8Emitter::DefineIntersect() {
 				const auto indices = Extract(v4, hit, 0), depths = Extract(v4, hit, 1);
 				for (uint32_t i = 0; i < 4; ++i) {
 					dst[slot * 4 + i] = Extract(u, indices, i);
-					keys[slot * 4 + i] = Extract(u, depths, i);
+					distances[slot * 4 + i] = Extract(u, depths, i);
 				}
 			}
 			const auto sort = Bit(d[1], 31), wide = Both(sort, Bit(d[3], 21)), tri_first = Bit(d[1], 20);
@@ -428,15 +421,26 @@ void Bvh8Emitter::DefineIntersect() {
 			    {4,5}, {6,7}, {4,6}, {5,7}, {5,6}, {0,4}, {1,5}, {1,4}, {2,6}, {3,7}, {3,6}, {2,4}, {3,5}, {3,4}}};
 			const auto unsorted = Make(slot_type, std::array{Make(v4, std::span(dst).first(4)),
 			    Make(v4, std::span(dst).subspan(4, 4))});
-			const auto sorted_result = EmitValueOrDefaultIfCondition(s, sort, slot_type, unsorted, [&] {
+			// One network per order: comparing by distance alone needs no node kinds.
+			const auto network_result = [&](bool by_kind, uint32_t enabled, uint32_t otherwise) {
+			return EmitValueOrDefaultIfCondition(s, enabled, slot_type, otherwise, [&] {
 				auto sorted_dst = dst;
+				auto keys = distances;
+				std::array<uint32_t, 8> tri {};
+				if (by_kind) for (uint32_t i = 0; i < 8; ++i)
+					tri[i] = Binary(s, spv::OpULessThan, b, And(dst[i], C(7)), C(2));
 				for (size_t step = 0; step < network.size(); ++step) {
 					const auto [x, y] = network[step];
-					const auto is_tri = [&](uint32_t index) { return Binary(s, spv::OpULessThan, b, And(index, C(7)), C(2)); };
-					const auto xt = is_tri(sorted_dst[x]), yt = is_tri(sorted_dst[y]);
 					auto swap = Fcmp(spv::OpFOrdGreaterThan, Float(keys[x]), Float(keys[y]));
-					swap = Select(s, b, Both(tri_first, Binary(s, spv::OpLogicalNotEqual, b, xt, yt)), yt, swap);
-					if (step >= 10) swap = Both(wide, swap);
+					if (by_kind) {
+						const auto xt = tri[x], yt = tri[y];
+						swap = Select(s, b, Binary(s, spv::OpLogicalNotEqual, b, xt, yt), yt, swap);
+						if (step >= 10) swap = Both(wide, swap);
+						tri[x] = Select(s, b, swap, yt, xt);
+						tri[y] = Select(s, b, swap, xt, yt);
+					} else if (step >= 10) {
+						swap = Both(wide, swap);
+					}
 					const auto key = keys[x], index = sorted_dst[x];
 					const auto later = [&](uint32_t position) {
 						return std::ranges::any_of(std::span(network).subspan(step + 1), [=](auto pair) {
@@ -451,6 +455,9 @@ void Bvh8Emitter::DefineIntersect() {
 				return Make(slot_type, std::array{Make(v4, std::span(sorted_dst).first(4)),
 				    Make(v4, std::span(sorted_dst).subspan(4, 4))});
 			});
+			};
+			const auto sorted_result = network_result(true, Both(sort, tri_first),
+			    network_result(false, Both(sort, Not(tri_first)), unsorted));
 			for (uint32_t slot = 0; slot < 2; ++slot) {
 				const auto indices = Extract(v4, sorted_result, slot);
 				for (uint32_t i = 0; i < 4; ++i) dst[slot * 4 + i] = Extract(u, indices, i);
@@ -466,7 +473,6 @@ void Bvh8Emitter::DefineIntersect() {
 void DefineTrinityBvhIntersect(EmitterState& s) {
 	if (!s.program.info.bvh8) return;
 	Bvh8Emitter e {s};
-	e.DefineDecompress();
 	e.DefineTriangle();
 	e.DefineBoxes();
 	e.DefineIntersect();

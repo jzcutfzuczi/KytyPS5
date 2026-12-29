@@ -85,6 +85,11 @@ struct ResourceSnapshot {
 	// GPU-selected roots bound as null because their candidates cannot be served (only with
 	// SrtRuntime::null_failed_roots).
 	uint32_t nulled_roots = 0;
+	// The words of an enumerated image heap's key map that may hold a candidate ordinal (counted
+	// from the map's first ordinal) and the heap's image resource; every other word is 0. Saros
+	// draws with a heap of 5500 candidates in a map of 262144 words.
+	std::vector<uint32_t> heap_map_words;
+	uint32_t              heap_map_root = UINT32_MAX;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

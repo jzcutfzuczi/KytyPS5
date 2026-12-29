@@ -426,54 +426,45 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		written_begin = std::min(written_begin, buffer_address + copy.srcOffset);
 		written_end   = std::max(written_end, buffer_address + copy.srcOffset + copy.size);
 	}
+	// Into the pages that are still GPU-dirty only, under the region lock: a page another
+	// publisher cleaned meanwhile may hold a store the guest made since. The garbage collector's
+	// download (async) meets them too: a guest thread waits for its own download of a page while
+	// the collection of the page's buffer is recorded behind it.
+	auto publish = [this, total_size, buffer_address, copies = std::move(copies),
+	                download = std::move(download), taken = std::move(taken)] {
+		download.buffer->Invalidate(download.offset, total_size);
+		const Common::GuestStoreScope store_path(Common::GuestStorePath::BufferReadback,
+		                                         buffer_address);
+		size_t                        next = 0;
+		for (const auto& range: taken) {
+			m_memory_tracker.PublishGpuModified(
+			    range.address, range.size, [] { return true; },
+			    [&](uint64_t address, uint64_t bytes) noexcept {
+				    while (next < copies.size() &&
+				           buffer_address + copies[next].srcOffset + copies[next].size <=
+				               address) {
+					    ++next;
+				    }
+				    for (auto i = next; i < copies.size(); ++i) {
+					    const auto start = buffer_address + copies[i].srcOffset;
+					    if (start >= address + bytes) {
+						    break;
+					    }
+					    const auto from = std::max(address, start);
+					    const auto to   = std::min(address + bytes, start + copies[i].size);
+					    Libs::LibKernel::Memory::WriteBacking(
+					        from,
+					        download.mapped +
+					            (copies[i].dstOffset - download.offset + (from - start)),
+					        to - from);
+				    }
+			    });
+		}
+	};
 	if constexpr (async) {
-		auto publish = [total_size, buffer_address, copies = std::move(copies),
-		                download = std::move(download)] {
-			download.buffer->Invalidate(download.offset, total_size);
-			const Common::GuestStoreScope store_path(Common::GuestStorePath::BufferReadback,
-			                                         buffer_address);
-			for (const auto& copy: copies) {
-				Libs::LibKernel::Memory::WriteBacking(
-				    buffer_address + copy.srcOffset,
-				    download.mapped + (copy.dstOffset - download.offset), copy.size);
-			}
-		};
 		m_scheduler.DeferPriorityOperation(
 		    std::move(publish), GuestWrites {written_begin, written_end - written_begin});
 	} else {
-		// Into the pages that are still GPU-dirty only, under the region lock: a page another
-		// publisher cleaned meanwhile may hold a store the guest made since.
-		auto publish = [this, total_size, buffer_address, copies = std::move(copies),
-		                download = std::move(download), taken = std::move(taken)] {
-			download.buffer->Invalidate(download.offset, total_size);
-			const Common::GuestStoreScope store_path(Common::GuestStorePath::BufferReadback,
-			                                         buffer_address);
-			size_t                        next = 0;
-			for (const auto& range: taken) {
-				m_memory_tracker.PublishGpuModified(
-				    range.address, range.size, [] { return true; },
-				    [&](uint64_t address, uint64_t bytes) noexcept {
-					    while (next < copies.size() &&
-					           buffer_address + copies[next].srcOffset + copies[next].size <=
-					               address) {
-						    ++next;
-					    }
-					    for (auto i = next; i < copies.size(); ++i) {
-						    const auto start = buffer_address + copies[i].srcOffset;
-						    if (start >= address + bytes) {
-							    break;
-						    }
-						    const auto from = std::max(address, start);
-						    const auto to   = std::min(address + bytes, start + copies[i].size);
-						    Libs::LibKernel::Memory::WriteBacking(
-						        from,
-						        download.mapped +
-						            (copies[i].dstOffset - download.offset + (from - start)),
-						        to - from);
-					    }
-				    });
-			}
-		};
 		if (batch != nullptr) {
 			batch->emplace_back(std::move(publish));
 		} else {
@@ -499,7 +490,7 @@ bool BufferCache::ReadBackInPlace(Buffer& buffer, uint64_t vaddr, uint64_t size)
 	uint64_t dirty = 0;
 	m_gpu_modified_ranges.ForEachInRange(
 	    vaddr, size, [&](uint64_t begin, uint64_t end) { dirty += end - begin; });
-	if (dirty == 0 || dirty > m_in_place_limit) {
+	if (dirty == 0 || dirty > InPlaceLimit(buffer)) {
 		return false;
 	}
 	if (!m_scheduler.IsFree(write_tick)) {
@@ -646,7 +637,7 @@ void BufferCache::ProbeInPlaceReadbacks() {
 void BufferCache::ConfirmInPlaceReadbacks() {
 	const auto first = std::move(m_in_place_first);
 	m_in_place_first.clear();
-	const auto second   = MeasureReadbacks();
+	const auto second   = MeasureReadbacks(first);
 	const auto combined = InPlaceReadbacks::Combine(first, second);
 	const auto decision =
 	    InPlaceReadbacks::Decide(Config::InPlaceReadbacks::Auto, combined, MaxInPlaceReadback);
@@ -664,19 +655,25 @@ void BufferCache::ConfirmInPlaceReadbacks() {
 	    InPlaceReadbackLimit(first_limit), InPlaceReadbackLimit(second_limit)));
 }
 
-std::vector<InPlaceReadbacks::Sample> BufferCache::MeasureReadbacks() {
+std::vector<InPlaceReadbacks::Sample> BufferCache::MeasureReadbacks(
+    std::span<const InPlaceReadbacks::Sample> known) {
 	// A buffer of the kind game buffers are (device-local, host-readable where the device has
 	// such memory), written by the GPU, then read both ways at sizes readbacks take.
 	Buffer probe(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, MaxInPlaceReadback,
-	             true);
+	             HostAccess::Window);
 	if (!probe.IsHostReadable()) {
 		return {};
 	}
 	probe.Fill(0, MaxInPlaceReadback, 0x5a5a5a5au);
 	m_scheduler.Finish();
 	std::vector<uint8_t> scratch(static_cast<size_t>(MaxInPlaceReadback));
-	// Touch the mapping once: page-table misses are not the cost of a readback.
-	probe.ReadMapped(0, MaxInPlaceReadback, scratch.data());
+	// Touch the mapping once: page-table misses are not the cost of a readback. The second probe
+	// runs in the middle of the game, so it touches only what it reads.
+	const auto confirmed = InPlaceReadbacks::SizesToConfirm(known);
+	const auto touched   = known.empty()    ? MaxInPlaceReadback
+	                       : confirmed == 0 ? uint64_t {0}
+	                                        : known[confirmed - 1].bytes;
+	probe.ReadMapped(0, touched, scratch.data());
 	const auto           now = [] { return std::chrono::steady_clock::now(); };
 	const auto           ns  = [](auto duration) {
 		return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
@@ -684,6 +681,12 @@ std::vector<InPlaceReadbacks::Sample> BufferCache::MeasureReadbacks() {
 	std::vector<InPlaceReadbacks::Sample> samples;
 	for (const uint64_t bytes: {uint64_t {4} << 10u, uint64_t {16} << 10u, uint64_t {64} << 10u,
 	                            uint64_t {256} << 10u, MaxInPlaceReadback}) {
+		if (samples.size() < known.size() && samples.size() >= confirmed) {
+			// The first probe settled this size: reading it again would hold up the frame, for
+			// about 100 ms over all sizes on a host with slow reads.
+			samples.push_back(known[samples.size()]);
+			continue;
+		}
 		auto& sample = samples.emplace_back();
 		sample.bytes = bytes;
 		// The best of eight: the probe runs while the session boots, and other threads and other
@@ -852,6 +855,7 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 		ConfirmInPlaceReadbacks();
 	}
 	UpdateGuestCopyRule();
+	StartGuestDownloads(requests);
 	struct Served {
 		uint64_t base   = 0;
 		uint64_t size   = 0;
@@ -891,6 +895,14 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 		DrainPublished();
 		const auto buffer_id = FindBuffer(result.base, result.size);
 		auto&      buffer    = m_slot_buffers[buffer_id];
+		if (request.handoff != nullptr &&
+		    HandOffDownload(request)) {
+			result.skip   = true;
+			result.handed = true;
+			NoteGuestReadback(buffer, request.vaddr, false);
+			request.done->release();
+			continue;
+		}
 		if (IsRegionGpuModified(result.base, result.size)) {
 			// GPU-modified ranges come as many small scattered islands, so a readback widens to
 			// a window of its buffer (a fault read: the window around the faulting byte), which
@@ -904,12 +916,10 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 			                            ? request.vaddr + 1u
 			                            : request.vaddr + request.size;
 			const bool narrow =
-			    (request.kind == GuestReadback::Kind::Write &&
-			     request.reason == Common::GpuTiming::SyncReason::CpuWrite &&
-			     InPlaceReadbacks::NarrowStore(NarrowReadbacks(), Config::NarrowReadbacksChosen(),
-			                                   buffer.IsHostReadable())) ||
-			    (request.kind == GuestReadback::Kind::Read &&
-			     request.reason == Common::GpuTiming::SyncReason::WalkRead && NarrowReadbacks());
+			    NarrowReadbacks(buffer) && ((request.kind == GuestReadback::Kind::Write &&
+			                           request.reason == Common::GpuTiming::SyncReason::CpuWrite) ||
+			                          (request.kind == GuestReadback::Kind::Read &&
+			                           request.reason == Common::GpuTiming::SyncReason::WalkRead));
 			if (narrow) {
 				const auto start = std::max(Common::AlignDown(request.vaddr, TRACKER_PAGE_SIZE),
 				                            buffer.CpuAddress());
@@ -932,18 +942,21 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 			// requests of the batch may wait for the GPU.
 			result.skip   = true;
 			result.handed = true;
+			NoteGuestReadback(buffer, request.vaddr, false);
 			request.done->release();
 			continue;
 		}
 		AwaitSubmittedDownloads(result.base, result.size);
 		if (ReadBackInPlace(buffer, result.base, result.size)) {
 			// Published already: only the tracker state below remains.
+			NoteGuestReadback(buffer, request.vaddr, false);
 			result.copied = true;
 			continue;
 		}
 		result.copied =
 		    DownloadBufferMemory<false>(buffer, result.base, result.size, &publications);
 		if (result.copied) {
+			NoteGuestReadback(buffer, request.vaddr, true);
 			if (submit_reason) {
 				// Rides the submission of an earlier request of the batch.
 				Common::GpuTiming::Sync().AddJoinedReadback(request.reason);
@@ -979,29 +992,101 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 	}
 }
 
+static constexpr uint64_t MaxHotTouchPages = 16;
+
+// A readback served here holds up the GPU thread until the GPU has run everything recorded before
+// it, and the GPU gets no new work meanwhile. The bytes a guest thread asks for travel with the
+// asynchronous downloads instead: recorded and submitted here, waited for by the guest thread.
+void BufferCache::StartGuestDownloads(std::span<const GuestReadback> requests) {
+	std::optional<Common::GpuTiming::SyncReason> reason;
+	DrainPublished();
+	for (const auto& request: requests) {
+		if (request.handoff == nullptr) {
+			continue;
+		}
+		const auto [base, size] = GuestDownloadRange(request);
+		if (!IsRegionRegistered(base, size) || !IsRegionGpuModified(base, size) ||
+		    SubmittedDownloadTick(base, size) != 0) {
+			continue;
+		}
+		const auto pages = Common::AlignUp(base + size, CACHING_PAGESIZE) -
+		                   Common::AlignDown(base, CACHING_PAGESIZE);
+		if (pages > MaxHotTouchPages * CACHING_PAGESIZE) {
+			continue;
+		}
+		TouchHotPages(base, size);
+		m_pending_async.Add(Common::AlignDown(base, CACHING_PAGESIZE), pages);
+		if (!reason) {
+			reason = request.reason;
+		}
+	}
+	if (reason) {
+		const Common::GpuTiming::SyncScope sync_reason(*reason);
+		m_scheduler.Flush();
+	}
+}
+
+std::pair<uint64_t, uint64_t>
+BufferCache::GuestDownloadRange(const GuestReadback& request) {
+	return {request.vaddr, request.kind == GuestReadback::Kind::Around ? 1u : request.size};
+}
+
+bool BufferCache::HandOffDownload(const GuestReadback& request) {
+	const auto [first, bytes] = GuestDownloadRange(request);
+	const auto tick           = SubmittedDownloadTick(first, bytes);
+	if (tick == 0) {
+		return false;
+	}
+	auto copy        = std::make_shared<GuestCopy>();
+	copy->base       = first;
+	copy->size       = bytes;
+	copy->wait_tick  = tick;
+	*request.handoff = std::move(copy);
+	return true;
+}
+
 // The hot set: the pages the game reads back every frame (a town of Ghost of Yotei faults about
 // 500 distinct pages per frame). When full, the coldest eighth is evicted at once, so an insert
 // costs O(1) amortized instead of a scan of the whole set.
 static constexpr size_t   MaxHotPages      = 2048;
-static constexpr uint64_t MaxHotTouchPages = 16;
+static constexpr auto     MinHotLifetime   = std::chrono::seconds(8);
+static constexpr auto     MaxHotLifetime   = std::chrono::seconds(128);
+static constexpr size_t   MaxHotAges       = 16384;
 
 void BufferCache::TouchHotPages(uint64_t vaddr, uint64_t size) {
 	const auto first = vaddr & ~(CACHING_PAGESIZE - 1u);
 	const auto last  = std::min(Common::AlignUp(vaddr + size, CACHING_PAGESIZE),
 	                            first + MaxHotTouchPages * CACHING_PAGESIZE);
 	const auto touch = ++m_hot_touch_sequence;
+	const auto now   = std::chrono::steady_clock::now();
 	for (auto page = first; page < last; page += CACHING_PAGESIZE) {
+		std::chrono::steady_clock::duration lifetime = MinHotLifetime;
+		if (const auto age = m_hot_ages.find(page); age != m_hot_ages.end()) {
+			lifetime = age->second.lifetime;
+		}
 		if (auto it = m_hot_pages.find(page); it != m_hot_pages.end()) {
 			it->second.touched = touch;
 			it->second.faulted = touch;
+			it->second.expires = std::max(it->second.expires, now + lifetime);
 			continue;
 		}
+		if (const auto age = m_hot_ages.find(page); age != m_hot_ages.end()) {
+			// Read again right after it was dropped: the guest had been reading it all along.
+			lifetime = now - age->second.dropped < std::chrono::seconds(2)
+			               ? std::min<std::chrono::steady_clock::duration>(lifetime * 2,
+			                                                               MaxHotLifetime)
+			               : std::chrono::steady_clock::duration {MinHotLifetime};
+			age->second.lifetime = lifetime;
+		}
+		// Pages become hot together; spread their ends so that they do not fault together.
+		lifetime += lifetime / 64 * static_cast<int64_t>((page / CACHING_PAGESIZE * 37u) % 64u);
 		if (m_hot_pages.size() >= MaxHotPages) {
 			EvictColdHotPages(touch);
 		}
 		m_hot_pages.emplace(page, HotPage {.touched = touch,
 		                                   .faulted = touch,
-		                                   .epoch   = std::make_shared<std::atomic<uint64_t>>(0)});
+		                                   .epoch   = std::make_shared<std::atomic<uint64_t>>(0),
+		                                   .expires = now + lifetime});
 	}
 }
 
@@ -1053,9 +1138,19 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
 	const auto first = vaddr & ~(CACHING_PAGESIZE - 1u);
 	const auto touch = ++m_hot_touch_sequence;
 	const auto end   = m_hot_pages.lower_bound(vaddr + size);
-	for (auto it = m_hot_pages.lower_bound(first); it != end; ++it) {
-		// A page served asynchronously never faults again, so the GPU writes keep it hot; it
-		// ages out once the GPU stops writing it.
+	auto       it    = m_hot_pages.lower_bound(first);
+	if (it == end) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	for (; it != end; ++it) {
+		if (now >= it->second.expires) {
+			m_make_unreadable.push_back(it->first);
+			m_hot_expired.push_back(it->first);
+			continue;
+		}
+		// A page served asynchronously never faults again, so the GPU writes keep it hot until
+		// its lifetime ends.
 		it->second.touched = touch;
 		m_pending_async.Add(it->first, CACHING_PAGESIZE);
 		// A clean page keeps its (current) bytes readable while the recorded write is pending;
@@ -1077,6 +1172,16 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
 	for (auto it = m_hot_pages.lower_bound(first); it != end; ++it) {
 		it->second.epoch->fetch_add(1, std::memory_order_acq_rel);
 	}
+	// Dropped after the epoch moved: a download of the page still on its way is not published.
+	if (!m_hot_expired.empty() && m_hot_ages.size() > MaxHotAges) {
+		m_hot_ages.clear();
+	}
+	for (const auto page: m_hot_expired) {
+		m_hot_pages.erase(page);
+		auto& age = m_hot_ages.try_emplace(page, HotPageAge {.lifetime = MinHotLifetime}).first->second;
+		age.dropped = now;
+	}
+	m_hot_expired.clear();
 }
 
 void BufferCache::DrainPublished() {
@@ -1137,7 +1242,7 @@ bool BufferCache::HandOffGuestCopy(const GuestReadback& request, Buffer& buffer,
 		copy->intervals.push_back({begin, end - begin});
 		dirty += end - begin;
 	});
-	if (dirty == 0 || dirty > m_in_place_limit) {
+	if (dirty == 0 || dirty > InPlaceLimit(buffer)) {
 		return false;
 	}
 	copy->buffer         = &buffer;
@@ -1256,11 +1361,17 @@ void BufferCache::UpdateGuestCopyRule() {
 	    static_cast<double>(last.copy_ns) / 1e3));
 }
 
-bool BufferCache::NarrowReadbacks() const {
+bool BufferCache::NarrowReadbacks(const Buffer& buffer) const {
 	if (Config::NarrowReadbacksChosen()) {
 		return Config::NarrowReadbacksEnabled();
 	}
-	return Config::GuestThreadReadbacksEnabled() && m_guest_copy_rule.Active();
+	// Where host-readable buffers are limited, a guest thread cannot copy from most buffers: each
+	// narrow readback would be a submission of its own, thousands per second while the game
+	// streams. One window of such a buffer serves the stores that follow it.
+	const bool limited =
+	    m_graphics.mapped_buffers.GetLimits().total != MappedBufferBudget::Unlimited;
+	return Config::GuestThreadReadbacksEnabled() && m_guest_copy_rule.Active() &&
+	       (!limited || buffer.IsHostReadable());
 }
 
 void BufferCache::WaitGuestCopies(BufferId id) {
@@ -1607,7 +1718,109 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	DeleteBuffer(overlap_id);
 }
 
-BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size, bool by_address) {
+bool BufferCache::PlacesReadbackBuffers() const {
+	return m_graphics.mapped_buffers.GetLimits().total != MappedBufferBudget::Unlimited &&
+	       Config::GetReadbackBuffers() != Config::ReadbackBuffers::First;
+}
+
+HostAccess BufferCache::PlaceBuffer(uint64_t vaddr, uint64_t size) const {
+	if (!PlacesReadbackBuffers()) {
+		return HostAccess::Window;
+	}
+	if (!m_readback_heat.IsHot(vaddr, size)) {
+		return HostAccess::None;
+	}
+	return Config::GetReadbackBuffers() == Config::ReadbackBuffers::Memory ? HostAccess::Memory
+	                                                                      : HostAccess::Window;
+}
+
+uint64_t BufferCache::InPlaceLimit(const Buffer& buffer) const {
+	// The probe measured device memory; reads of cached host memory need no measurement.
+	return buffer.IsInHostMemory() && Config::GetInPlaceReadbacks() != Config::InPlaceReadbacks::Off
+	           ? MaxInPlaceReadback
+	           : m_in_place_limit;
+}
+
+void BufferCache::NoteGuestReadback(const Buffer& buffer, uint64_t vaddr, bool copied) {
+	if (!PlacesReadbackBuffers()) {
+		return;
+	}
+	m_readback_heat.Note(vaddr);
+	if (!copied) {
+		return;
+	}
+	const auto size = buffer.Size();
+	m_readback_copies[buffer.IsHostReadable()          ? 3
+	                  : size <= (uint64_t {1} << 20u)  ? 0
+	                  : size <= (uint64_t {16} << 20u) ? 1
+	                                                   : 2]++;
+	if (!buffer.IsHostReadable()) {
+		m_readback_candidates.insert(buffer.CpuAddress());
+	}
+}
+
+void BufferCache::MoveReadbackBuffers() {
+	if (!PlacesReadbackBuffers()) {
+		return;
+	}
+	const bool  memory = Config::GetReadbackBuffers() == Config::ReadbackBuffers::Memory;
+	const auto& budget = memory ? m_graphics.readback_buffers : m_graphics.mapped_buffers;
+	const auto  move   = [this](BufferId id, HostAccess access) {
+		auto&      buffer  = m_slot_buffers[id];
+		const auto address = buffer.CpuAddress();
+		const auto size    = buffer.Size();
+		// The replacement covers exactly this buffer (ResolveOverlaps reserves room for streams).
+		buffer.stream_score = 0;
+		(void)CreateBuffer(address, size, false, access);
+	};
+	size_t moves = 0;
+	for (const auto address: std::exchange(m_readback_candidates, {})) {
+		const auto it = m_buffers.find(address);
+		if (moves == MaxReadbackMoves || it == m_buffers.end()) {
+			continue;
+		}
+		const auto  id     = it->second;
+		const auto& buffer = m_slot_buffers[id];
+		const auto  limits = budget.GetLimits();
+		const auto  used   = budget.Used();
+		if (buffer.IsHostReadable() || !m_readback_heat.IsHot(address, buffer.Size()) ||
+		    buffer.Size() > limits.single || used > limits.total ||
+		    buffer.Size() > limits.total - used) {
+			continue;
+		}
+		move(id, memory ? HostAccess::Memory : HostAccess::Window);
+		moves++;
+		m_readback_moved_in++;
+	}
+	if (m_gc_tick % ReadbackHeatInterval != 0) {
+		return;
+	}
+	m_readback_heat.Decay();
+	std::vector<BufferId> cold;
+	for (const auto& [address, id]: m_buffers) {
+		const auto& buffer = m_slot_buffers[id];
+		if (buffer.IsHostReadable() && m_readback_heat.Sum(address, buffer.Size()) == 0) {
+			cold.push_back(id);
+			if (cold.size() == MaxReadbackMoves) {
+				break;
+			}
+		}
+	}
+	for (const auto id: cold) {
+		move(id, HostAccess::None);
+	}
+	m_readback_moved_out += cold.size();
+	LOGF("Readback buffers: %" PRIu64 " MiB in %s, %" PRIu64 " moved in, %" PRIu64
+	     " moved out; readbacks copied by the GPU from buffers up to 1 MiB %" PRIu64
+	     ", 16 MiB %" PRIu64 ", larger %" PRIu64 ", host-readable %" PRIu64 "\n",
+	     budget.Used() >> 20u, memory ? "host memory" : "the mappable heap", m_readback_moved_in,
+	     m_readback_moved_out, m_readback_copies[0], m_readback_copies[1], m_readback_copies[2],
+	     m_readback_copies[3]);
+	m_readback_copies.fill(0);
+}
+
+BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size, bool by_address,
+                                   std::optional<HostAccess> access) {
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
@@ -1616,6 +1829,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size, bool by_addres
 	// Without room in device memory the texture cache frees images this frame has not used, and
 	// only then the buffer goes to host memory, where the GPU reads it over the bus.
 	const GuestRange range {overlap.begin, overlap.end - overlap.begin};
+	const auto       placed_in = access ? *access : PlaceBuffer(range.address, range.size);
 	BufferId         id;
 	auto rule = m_texture_cache.BeginReclaim(MemoryReclaim::Request::Buffer)
 	                ? MemoryReclaim::Rule::DeviceOrNull
@@ -1623,7 +1837,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size, bool by_addres
 	for (;;) {
 		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, range.address,
 		                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
-		                           range.size, true, rule);
+		                           range.size, placed_in, rule);
 		const bool placed = m_slot_buffers[id].Handle() != nullptr;
 		m_texture_cache.ReportReclaim(placed && rule == MemoryReclaim::Rule::DeviceOrNull);
 		if (placed) {
@@ -2078,45 +2292,41 @@ void BufferCache::UploadConsumedUnbuffered(Buffer& buffer) {
 
 bool BufferCache::ConsumeCpuModified(uint64_t vaddr, uint64_t size) {
 	// Taking the CPU-modified state of the range also takes it from the buffers that hold the
-	// range, so every page taken goes to its buffer: the guest's stores reach it instead of being
-	// dropped with the state. Pages no buffer holds are remembered: a buffer created over them
-	// later takes their guest bytes, which their state no longer reports.
-	// The state is taken once. Other threads store meanwhile (the range can lie in memory the
-	// guest reuses, named by an old descriptor), and a page taken in a second pass, after the
-	// buffers were synchronized, would leave its buffer without the store and nothing to report
-	// it.
-	std::vector<GuestRange> taken;
-	m_memory_tracker.ForEachUploadRange(
-	    vaddr, size, false,
-	    [&](uint64_t address, uint64_t bytes) noexcept { taken.push_back({address, bytes}); },
-	    []() noexcept {});
-	std::vector<vk::BufferCopy> copies;
-	for (const auto& range: taken) {
-		auto unbuffered = range.address;
-		ForEachBufferPart(range.address, range.End(),
-		                  [&](BufferId id, uint64_t first, uint64_t last) {
-			                  if (unbuffered < first) {
-				                  m_consumed_unbuffered.Add(unbuffered, first - unbuffered);
-			                  }
-			                  unbuffered   = last;
-			                  auto& buffer = m_slot_buffers[id];
-			                  copies.clear();
-			                  copies.emplace_back(0, buffer.Offset(first), last - first);
-			                  if (const auto source = UploadCopies(buffer, copies, last - first)) {
-				                  RecordUpload(buffer, source, copies);
-			                  }
-		                  });
-		if (unbuffered < range.End()) {
-			m_consumed_unbuffered.Add(unbuffered, range.End() - unbuffered);
+	// range, so their parts are synchronized: the guest's stores reach those buffers instead of
+	// being dropped with the state. Pages no buffer holds are remembered: a buffer created over
+	// them later takes their guest bytes, which their state no longer reports. Each page is taken
+	// once, by the one or the other: a guest thread can store into a page of a buffer right after
+	// its upload, and a second pass over it would drop that store. The buffer then kept its old
+	// bytes for good (indirect arguments among them, whose dispatch never ended), and a readback
+	// of the page put them back into guest memory.
+	bool       modified = false;
+	const auto consume  = [&](uint64_t begin, uint64_t end) {
+		if (begin >= end) {
+			return;
 		}
-	}
-	return !taken.empty();
+		m_memory_tracker.ForEachUploadRange(
+		    begin, end - begin, false,
+		    [&](uint64_t address, uint64_t bytes) noexcept {
+			    modified = true;
+			    m_consumed_unbuffered.Add(address, bytes);
+		    },
+		    []() noexcept {});
+	};
+	auto taken = vaddr;
+	ForEachBufferPart(vaddr, vaddr + size, [&](BufferId id, uint64_t first, uint64_t last) {
+		consume(taken, first);
+		modified |= UploadCpuModified(m_slot_buffers[id], first, last - first, false);
+		taken = last;
+	});
+	consume(taken, vaddr + size);
+	return modified;
 }
 
 void BufferCache::RunGarbageCollector() {
 	ProbeBdaReaders();
 	KeepAccessedBdaBuffers();
 	const auto tick = m_gc_tick++;
+	MoveReadbackBuffers();
 	if (m_graphics.CanReportMemoryUsage()) {
 		UpdateGcMarks();
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
@@ -2213,6 +2423,79 @@ void BufferCache::NoteOpenWrite(Buffer& buffer, BufferId id) {
 	}
 }
 
+void BufferCache::TakeImageWriteBack(vk::Buffer source, uint64_t source_offset, GuestRange range,
+                                     GuestRange kept) {
+	struct Part {
+		BufferId       id;
+		vk::BufferCopy copy;
+	};
+	std::vector<Part> parts;
+	const auto        add = [&](uint64_t begin, uint64_t end) {
+		if (begin >= end) {
+			return;
+		}
+		ForEachBufferPart(begin, end, [&](BufferId id, uint64_t first, uint64_t last) {
+			parts.push_back({id,
+			                 {source_offset + (first - range.address),
+			                  m_slot_buffers[id].Offset(first), last - first}});
+		});
+	};
+	if (kept.size == 0) {
+		add(range.address, range.End());
+	} else {
+		add(range.address, std::clamp(kept.address, range.address, range.End()));
+		add(std::clamp(kept.End(), range.address, range.End()), range.End());
+	}
+	if (parts.empty()) {
+		return;
+	}
+	m_scheduler.EndRendering();
+	const auto        command = m_scheduler.Current().Handle();
+	vk::MemoryBarrier barrier {};
+	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0, nullptr, 0,
+	                        nullptr);
+	for (const auto& part: parts) {
+		auto& buffer = m_slot_buffers[part.id];
+		command.copyBuffer(source, buffer.Handle(), 1, &part.copy);
+		NoteOpenWrite(buffer, part.id);
+	}
+	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr, 0,
+	                        nullptr);
+}
+
+void BufferCache::SupersedeGpuWrites(GuestRange range, GuestRange kept) {
+	const auto supersede = [&](uint64_t begin, uint64_t end) {
+		if (begin >= end || !m_gpu_modified_ranges.Intersects(begin, end - begin)) {
+			return;
+		}
+		m_gpu_modified_ranges.Subtract(begin, end - begin);
+		// A page stays GPU-dirty while bytes outside the range are.
+		for (auto page = Common::AlignDown(begin, TRACKER_PAGE_SIZE); page < end;) {
+			const auto first = page;
+			while (page < end && !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+				page += TRACKER_PAGE_SIZE;
+			}
+			if (page != first) {
+				m_memory_tracker.UnmarkRegionAsGpuModified(first, page - first);
+			} else {
+				page += TRACKER_PAGE_SIZE;
+			}
+		}
+	};
+	if (kept.size == 0) {
+		supersede(range.address, range.End());
+	} else {
+		supersede(range.address, std::clamp(kept.address, range.address, range.End()));
+		supersede(std::clamp(kept.End(), range.address, range.End()), range.End());
+	}
+}
+
 void BufferCache::NoteCommandBoundary() {
 	if (m_open_writes.empty()) {
 		return;
@@ -2280,7 +2563,8 @@ void BufferCache::ForEachBufferPart(uint64_t start, uint64_t finish, Func&& func
 	}
 }
 
-void BufferCache::SynchronizeBda(const RangeSet& mapped, bool address_writes) {
+void BufferCache::SynchronizeBda(const RangeSet& mapped, bool address_writes,
+                                 std::span<const GuestRange> stores) {
 	m_bda_in_use = true;
 	// Take before walking: writes queued during synchronization remain pending.
 	auto& due = m_bda_due;
@@ -2298,7 +2582,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped, bool address_writes) {
 	// guest's bytes of that time at worst, never memory the buffer was allocated with. Work that
 	// stores through the page table takes all of them first: a store passed over and uploaded
 	// after the work would land over the work's stores, which no tracking records.
-	const bool all  = !m_bda_lazy || address_writes;
+	bool       all  = !m_bda_lazy || address_writes;
 	const auto part = [&](BufferId id, uint64_t first, uint64_t last) {
 		auto& buffer = m_slot_buffers[id];
 		if (!all && buffer.bda_use == BdaUse::Unread && !buffer.bda_new) {
@@ -2319,6 +2603,19 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped, bool address_writes) {
 		});
 	});
 	due.Clear();
+	if (!all && !m_bda_passed.Empty()) {
+		all = true;
+		for (const auto& range: stores) {
+			RangeSet::Cursor stores_mapping;
+			m_bda_passed.ForEachInRange(range.address, range.size, [&](uint64_t begin, uint64_t end) {
+				mapped.ForEachInRange(begin, end - begin, stores_mapping,
+				                      [&](uint64_t start, uint64_t finish) {
+					                      ForEachBufferPart(start, finish, part);
+				                      });
+			});
+			m_bda_passed.Subtract(range.address, range.size);
+		}
+	}
 	if (address_writes && !m_bda_passed.Empty()) {
 		RangeSet::Cursor passed_mapping;
 		m_bda_passed.ForEach([&](uint64_t begin, uint64_t end) {
@@ -2336,13 +2633,16 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped, bool address_writes) {
 	}
 	// One protection change per tracking region for all the written pages (they are typically
 	// many small ranges: the guest's writes since the last synchronization), then one upload
-	// per buffer.
+	// per buffer. Each upload is recorded before the next one takes its staging memory: that can
+	// wrap the staging ring, which waits for the recorded work only, and submit the commands. An
+	// upload not recorded by then has its bytes overwritten with a later buffer's, or reads them
+	// in a later submission than the one the ring waits for. (Saros' scene changes synchronize
+	// more than the ring holds at once; an indirect dispatch then took other data for its group
+	// counts and lost the device.)
 	auto& copies      = m_bda_copies;
 	auto& copy_owners = m_bda_copy_owners;
-	auto& sources     = m_bda_sources;
 	copies.clear();
 	copy_owners.clear();
-	sources.clear();
 	m_memory_tracker.ForEachUploadRanges(
 	    ranges,
 	    [&](size_t index, uint64_t address, uint64_t bytes) noexcept {
@@ -2358,22 +2658,13 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped, bool address_writes) {
 				    copies[last].srcOffset = total;
 				    total += copies[last].size;
 			    }
-			    sources.push_back(UploadCopies(
-			        m_slot_buffers[id], std::span {copies}.subspan(first, last - first), total));
+			    auto&      buffer = m_slot_buffers[id];
+			    const auto group  = std::span {copies}.subspan(first, last - first);
+			    const auto source = UploadCopies(buffer, group, total);
+			    RecordUpload(buffer, source, group);
 			    first = last;
 		    }
 	    });
-	size_t group = 0;
-	for (size_t first = 0; first < copies.size(); group++) {
-		const auto id   = owners[copy_owners[first]];
-		size_t     last = first;
-		while (last < copies.size() && owners[copy_owners[last]] == id) {
-			last++;
-		}
-		RecordUpload(m_slot_buffers[id], sources[group],
-		             std::span {copies}.subspan(first, last - first));
-		first = last;
-	}
 }
 
 } // namespace Libs::Graphics

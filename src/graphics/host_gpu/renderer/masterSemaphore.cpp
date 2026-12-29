@@ -3,7 +3,9 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/gpuTiming.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include <immintrin.h>
 
 #include <chrono>
 #include <cinttypes>
@@ -64,12 +66,31 @@ bool MasterSemaphore::Wait(uint64_t tick) {
 		return false;
 	}
 
+	const auto begin = std::chrono::steady_clock::now();
+	if (GuestGpu::IsGpuThread()) {
+		// Waking from the driver's wait takes the thread some 50 us after the GPU is done, and the
+		// GPU idles until this thread records again: watch short waits instead.
+		while (std::chrono::steady_clock::now() - begin < std::chrono::microseconds(400)) {
+			for (uint32_t spin = 0; spin < 32; spin++) {
+				_mm_pause();
+			}
+			Refresh();
+			if (IsFree(tick)) {
+				const auto spent = std::chrono::steady_clock::now() - begin;
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuWaits);
+				Common::GpuTiming::Sync().AddWait(
+				    Common::GpuTiming::CurrentSyncReason(),
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count());
+				return true;
+			}
+		}
+	}
+
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;
 	wait_info.pSemaphores    = &m_semaphore;
 	wait_info.pValues        = &tick;
 
-	const auto start = std::chrono::steady_clock::now();
 	{
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 		                                         Common::DebugCounters::Counter::GpuWaitNs);
@@ -78,7 +99,7 @@ bool MasterSemaphore::Wait(uint64_t tick) {
 			Failed("vkWaitSemaphores", result, tick);
 		}
 	}
-	const auto waited = std::chrono::steady_clock::now() - start;
+	const auto waited = std::chrono::steady_clock::now() - begin;
 	Common::GpuTiming::Sync().AddWait(
 	    Common::GpuTiming::CurrentSyncReason(),
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count());

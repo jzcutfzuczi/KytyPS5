@@ -28,9 +28,10 @@ struct HeapState {
 // Size of the device-memory blocks VMA suballocates from on heaps above 1 GiB (smaller heaps
 // keep VMA's heap/8). With VMA's 256 MiB default a frequently freed pool kept a nearly empty
 // block per memory type, and the free ranges of a block are only returned when the whole block
-// is: in Saros 0.9-1.8 GiB of the blocks held no image or buffer. Requests above half the
-// block size get memory of their own, as before for those above 128 MiB.
-inline constexpr uint64_t AllocatorBlockSize = 64 * MiB;
+// is: in Saros 0.9-1.8 GiB of the blocks held no image or buffer, and with 64 MiB still
+// 1.5-3.2 GiB after the scene changed (0.2-1.0 GiB with 16 MiB). Requests above half the block
+// size get memory of their own; that makes about 500 memory objects, of the 4096 Vulkan allows.
+inline constexpr uint64_t AllocatorBlockSize = 16 * MiB;
 
 // Memory of the heap that VMA does not own: the driver's local-memory surface for spills and
 // private arrays, pipelines, descriptor heaps, swapchain images.
@@ -115,6 +116,27 @@ namespace Detail {
 	        .critical = Detail::AtLeast(Detail::CriticalMark(budget), 2 * GiB)};
 }
 
+// The marks of `budget` once the session had the larger `peak`. The marks keep a wide distance to
+// the budget (1.6 GiB at the critical mark, on top of the reserve of GetTotalMemoryBudget), and a
+// budget drop that took them down with it put the usage above the critical mark at once although it
+// still fitted the smaller budget: a 16 GB card's budget fell from 14,426 to 13,059 MiB for a few
+// seconds, the critical mark from 12,787 to 11,420 with 11,963 in use, and the collectors freed
+// images the title used every few frames (white one-frame squares seen then, 47 -> 28 fps for
+// 100 s). The marks therefore stay where the peak put them as far as the smaller budget has room
+// for them: at least DropDistance below it at the critical mark, and twice that at the others.
+inline constexpr uint64_t DropDistance = GiB / 2;
+[[nodiscard]] constexpr CollectionMarks MarksAfterDrop(const CollectionMarks& own,
+                                                       const CollectionMarks& peak,
+                                                       uint64_t               budget) {
+	const auto keep = [budget](uint64_t own_mark, uint64_t peak_mark, uint64_t distance) {
+		const auto room = budget > distance ? budget - distance : 0;
+		return std::max(own_mark, std::min(peak_mark, room));
+	};
+	return {.trigger  = keep(own.trigger, peak.trigger, 2 * DropDistance),
+	        .pressure = keep(own.pressure, peak.pressure, 2 * DropDistance),
+	        .critical = keep(own.critical, peak.critical, DropDistance)};
+}
+
 // Follows the budget the OS gives the process while the title runs: other programs' device
 // memory and the OS change it (a 12 GB card's budget fell from 10.9 to 10.0 GiB during one
 // session), and marks read once at start then let the caches grow past it. Budget changes below
@@ -178,12 +200,14 @@ private:
 		m_valid   = true;
 		m_rising  = false;
 		m_budget  = cache_budget;
-		m_texture = TextureMarks(cache_budget);
-		m_buffer  = BufferMarks(cache_budget);
+		m_peak    = std::max(m_peak, cache_budget);
+		m_texture = MarksAfterDrop(TextureMarks(cache_budget), TextureMarks(m_peak), cache_budget);
+		m_buffer  = MarksAfterDrop(BufferMarks(cache_budget), BufferMarks(m_peak), cache_budget);
 		m_generation++;
 	}
 
 	uint64_t        m_budget     = 0;
+	uint64_t        m_peak       = 0; // The largest budget the marks followed.
 	uint64_t        m_generation = 0;
 	uint64_t        m_rise_since = 0;
 	uint64_t        m_rise_low   = 0;

@@ -15,6 +15,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/deviceFault.h"
@@ -66,7 +67,40 @@ bool GraphicContext::CreateAllocator() {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
 	}
+	SetMappedBufferLimits();
 	return true;
+}
+
+void GraphicContext::SetMappedBufferLimits() {
+	const auto& properties = physical_device_memory_properties;
+	std::array<MappedBufferBudget::Heap, VK_MAX_MEMORY_HEAPS> heaps {};
+	for (uint32_t i = 0; i < properties.memoryHeapCount; i++) {
+		heaps[i].size         = properties.memoryHeaps[i].size;
+		heaps[i].device_local = static_cast<bool>(properties.memoryHeaps[i].flags &
+		                                          vk::MemoryHeapFlagBits::eDeviceLocal);
+	}
+	for (uint32_t i = 0; i < properties.memoryTypeCount; i++) {
+		const auto     flags = properties.memoryTypes[i].propertyFlags;
+		constexpr auto both  = vk::MemoryPropertyFlagBits::eDeviceLocal |
+		                      vk::MemoryPropertyFlagBits::eHostVisible;
+		if ((flags & both) == both) {
+			heaps[properties.memoryTypes[i].heapIndex].mappable = true;
+		}
+	}
+	const auto limits = MappedBufferBudget::Decide(
+	    std::span(heaps).first(properties.memoryHeapCount), Config::MappedBufferLimitMiB());
+	mapped_buffers.SetLimits(limits);
+	readback_buffers.SetLimits({uint64_t {512} << 20u, uint64_t {16} << 20u});
+	if (limits.total == MappedBufferBudget::Unlimited) {
+		Log::WriteToConsoleAndLog("Host-readable buffers: not limited\n");
+	} else {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Host-readable buffers: at most {} MiB together, {} KiB each ({})\n",
+		    limits.total >> 20u, limits.single >> 10u,
+		    Config::MappedBufferLimitMiB() == MappedBufferBudget::AutoMiB
+		        ? "auto: small mappable heap, resizable BAR is off"
+		        : "--mapped-buffer-limit"));
+	}
 }
 
 void GraphicContext::DestroyAllocator() {
@@ -406,6 +440,11 @@ void GraphicContext::MonitorMemoryBudget() {
 	}
 	using MemoryBudget::MiB;
 	const auto& device = heaps.device;
+	if (mapped_buffers.GetLimits().total != MappedBufferBudget::Unlimited) {
+		LOGF("Host-readable buffers: %" PRIu64 " MiB in use, %" PRIu64
+		     " buffers placed in ordinary device memory\n",
+		     mapped_buffers.Used() / MiB, mapped_buffers.Refused());
+	}
 	LOGF("%sGPU memory: device %" PRIu64 " of %" PRIu64 " MiB budget, driver %" PRIu64
 	     " MiB, caches %" PRIu64 " MiB (limit %" PRIu64 ", unused in blocks %" PRIu64
 	     " MiB); driver memory in the host heap %" PRIu64 " MiB\n",

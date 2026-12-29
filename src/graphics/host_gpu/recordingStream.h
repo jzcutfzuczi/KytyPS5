@@ -31,7 +31,7 @@
 namespace Libs::Graphics::Recording {
 
 constexpr size_t   ChunkBytes = 64 * 1024;
-constexpr uint32_t ChunkCount = 64;
+constexpr uint32_t ChunkCount = 256;
 // A chunk is handed over after this many calls, so the stream's thread starts early.
 constexpr uint32_t ChunkMaxCalls = 128;
 // A chunk with this many calls is handed over early when the stream's thread has nothing to do.

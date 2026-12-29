@@ -28,26 +28,6 @@ uint32_t StackIndex(EmitterState& s, uint32_t control, uint32_t ring) {
 	    Binary(s, spv::OpShiftLeftLogical, TypeU32(s), ring, ConstantU32(s, 5)));
 }
 
-uint32_t StackPush(EmitterState& s, const MemoryResourceAccess& memory,
-                   uint32_t control, uint32_t node, uint32_t capacity) {
-	const auto u = TypeU32(s), b = TypeBool(s), zero = ConstantU32(s, 0), one = ConstantU32(s, 1);
-	const auto count = Bits(s, control, 0, 5), parent = Bits(s, control, 5, 5), ring = Bits(s, control, 10, 5);
-	const auto index = StackIndex(s, control, ring);
-	EmitIfCondition(s, EmitMemoryElementInBounds(s, memory, index), [&] {
-		s.builder.AddFunction(spv::OpStore, EmitMemoryElementPointer(s, memory, index), node);
-	});
-	control = Binary(s, spv::OpBitwiseOr, u, control,
-	    Select(s, u, Binary(s, spv::OpIEqual, b, count, capacity), ConstantU32(s, 1u << 30), zero));
-	control = Select(s, u, Binary(s, spv::OpIEqual, b, parent, capacity),
-	    Binary(s, spv::OpBitwiseAnd, u, control, ConstantU32(s, ~(1u << 29))), control);
-	control = SetBits(s, control, EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s,
-	    EmitAddU32(s, count, one), capacity), 0, 5);
-	control = SetBits(s, control, EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s,
-	    EmitAddU32(s, parent, one), capacity), 5, 5);
-	const auto next = EmitAddU32(s, ring, one);
-	return SetBits(s, control, Select(s, u, Binary(s, spv::OpIEqual, b, next, capacity), zero, next), 10, 5);
-}
-
 uint32_t StackPop(EmitterState& s, const MemoryResourceAccess& memory,
                   uint32_t control, uint32_t capacity) {
 	const auto u = TypeU32(s), b = TypeBool(s), zero = ConstantU32(s, 0), one = ConstantU32(s, 1);
@@ -121,60 +101,69 @@ void DefineBvhStack(EmitterState& s) {
 	};
 	const auto initial_valid = Binary(s, spv::OpLogicalOr, b, Unary(s, spv::OpLogicalNot, b, walkback),
 	    Binary(s, spv::OpLogicalOr, b, found(args[2]), found(args[3])));
-	const auto header = s.builder.AllocateId(), body = s.builder.AllocateId();
-	const auto cont = s.builder.AllocateId(), merge = s.builder.AllocateId();
-	s.builder.AddFunction(spv::OpBranch, header);
-	EmitLabel(s, header);
-	const auto index = s.builder.AllocateId(), control = s.builder.AllocateId();
-	const auto valid = s.builder.AllocateId(), skip_low = s.builder.AllocateId(), skip_high = s.builder.AllocateId();
-	const auto index_phi = s.builder.AddDeferredPhi(u, index, 2);
-	const auto control_phi = s.builder.AddDeferredPhi(u, control, 2);
-	const auto valid_phi = s.builder.AddDeferredPhi(b, valid, 2);
-	const auto low_phi = s.builder.AddDeferredPhi(b, skip_low, 2);
-	const auto high_phi = s.builder.AddDeferredPhi(b, skip_high, 2);
-	const auto more = Binary(s, spv::OpLogicalAnd, b, valid,
-	    Binary(s, spv::OpULessThan, b, index, ConstantU32(s, 8)));
-	s.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlDontUnrollMask);
-	s.builder.AddFunction(spv::OpBranchConditional, more, body, merge);
-	EmitLabel(s, body);
-	const auto high = Binary(s, spv::OpUGreaterThanEqual, b, index, ConstantU32(s, 4));
-	const auto high4 = s.builder.AllocateId();
-	s.builder.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(s, 4), high4, high, high, high, high);
-	const auto values = Select(s, vec4, high4, args[3], args[2]);
-	const auto node = s.builder.AllocateId();
-	s.builder.AddFunction(spv::OpVectorExtractDynamic, u, node, values, Bits(s, index, 0, 2));
-	const auto sentinel = Binary(s, spv::OpIEqual, b, Bits(s, node, 3, 29), ConstantU32(s, 0x1fffffff));
-	const auto enabled = Unary(s, spv::OpLogicalNot, b, Select(s, b, high, skip_high, skip_low));
-	const auto marker = Binary(s, spv::OpLogicalAnd, b, sentinel, enabled);
-	const auto next_low = Binary(s, spv::OpLogicalOr, b, skip_low,
-	    Binary(s, spv::OpLogicalAnd, b, marker, Binary(s, spv::OpIEqual, b, Bits(s, node, 1, 1), zero)));
-	const auto next_high = Binary(s, spv::OpLogicalOr, b, skip_high,
-	    Binary(s, spv::OpLogicalAnd, b, high,
-	        Binary(s, spv::OpLogicalAnd, b, marker, Binary(s, spv::OpIEqual, b, Bits(s, node, 2, 1), zero))));
-	const auto next_valid = Unary(s, spv::OpLogicalNot, b,
-	    Binary(s, spv::OpLogicalAnd, b, walkback, Binary(s, spv::OpIEqual, b, node, last)));
-	const auto push = Binary(s, spv::OpLogicalAnd, b, next_valid,
-	    Unary(s, spv::OpLogicalNot, b,
-	        Binary(s, spv::OpLogicalOr, b, sentinel, Select(s, b, high, next_high, next_low))));
-	const auto next_control = EmitValueOrDefaultIfCondition(s, push, u, control, [&] {
-		return StackPush(s, memory, control, node, capacity);
-	});
-	s.builder.AddFunction(spv::OpBranch, cont);
-	EmitLabel(s, cont);
-	const auto next_index = Binary(s, spv::OpISub, u, index, one);
-	s.builder.AddFunction(spv::OpBranch, header);
-	s.builder.PatchDeferredPhi(index_phi, 0, ConstantU32(s, 7), entry);
-	s.builder.PatchDeferredPhi(index_phi, 1, next_index, cont);
-	s.builder.PatchDeferredPhi(control_phi, 0, args[0], entry);
-	s.builder.PatchDeferredPhi(control_phi, 1, next_control, cont);
-	s.builder.PatchDeferredPhi(valid_phi, 0, initial_valid, entry);
-	s.builder.PatchDeferredPhi(valid_phi, 1, next_valid, cont);
-	s.builder.PatchDeferredPhi(low_phi, 0, ConstantBool(s, false), entry);
-	s.builder.PatchDeferredPhi(low_phi, 1, next_low, cont);
-	s.builder.PatchDeferredPhi(high_phi, 0, ConstantBool(s, false), entry);
-	s.builder.PatchDeferredPhi(high_phi, 1, next_high, cont);
-	EmitLabel(s, merge);
-	s.builder.AddFunction(spv::OpReturnValue, StackPop(s, memory, control, capacity));
+	// The eight pushes, unrolled on unpacked fields: every traversal step runs them.
+	const auto field = [&](uint32_t offset, uint32_t count) { return Bits(s, args[0], offset, count); };
+	const auto stack_base = field(15, 14);
+	auto count = field(0, 5), parent = field(5, 5), ring = field(10, 5);
+	auto overflow = ConstantBool(s, false), orphaned = ConstantBool(s, false);
+	auto valid = initial_valid;
+	std::array<uint32_t, 2> skip {ConstantBool(s, false), ConstantBool(s, false)};
+	const auto both = [&](uint32_t x, uint32_t y) { return Binary(s, spv::OpLogicalAnd, b, x, y); };
+	const auto either = [&](uint32_t x, uint32_t y) { return Binary(s, spv::OpLogicalOr, b, x, y); };
+	const auto negate = [&](uint32_t x) { return Unary(s, spv::OpLogicalNot, b, x); };
+	const auto equal = [&](uint32_t x, uint32_t y) { return Binary(s, spv::OpIEqual, b, x, y); };
+	for (uint32_t index = 8; index-- > 0;) {
+		const uint32_t high = index / 4;
+		const auto node = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpCompositeExtract, u, node, args[2 + high], index % 4);
+		const auto sentinel = Binary(s, spv::OpUGreaterThanEqual, b, node, ConstantU32(s, 0xfffffff8u));
+		const auto marker = both(sentinel, negate(skip[high]));
+		skip[0] = either(skip[0], both(marker, equal(Bits(s, node, 1, 1), zero)));
+		if (high != 0) skip[1] = either(skip[1], both(marker, equal(Bits(s, node, 2, 1), zero)));
+		valid = both(valid, negate(both(walkback, equal(node, last))));
+		const auto push = both(valid, negate(either(sentinel, skip[high])));
+		EmitIfCondition(s, push, [&] {
+			const auto slot = EmitAddU32(s, stack_base,
+			    Binary(s, spv::OpShiftLeftLogical, u, ring, ConstantU32(s, 5)));
+			EmitIfCondition(s, EmitMemoryElementInBounds(s, memory, slot), [&] {
+				s.builder.AddFunction(spv::OpStore, EmitMemoryElementPointer(s, memory, slot), node);
+			});
+		});
+		overflow = either(overflow, both(push, equal(count, capacity)));
+		orphaned = either(orphaned, both(push, equal(parent, capacity)));
+		const auto step = Select(s, u, push, one, zero);
+		count = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, EmitAddU32(s, count, step), capacity);
+		parent = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, EmitAddU32(s, parent, step), capacity);
+		const auto next = EmitAddU32(s, ring, step);
+		ring = Select(s, u, both(push, equal(next, capacity)), zero, next);
+	}
+	auto control = SetBits(s, args[0], count, 0, 5);
+	control = SetBits(s, control, parent, 5, 5);
+	control = SetBits(s, control, ring, 10, 5);
+	control = Binary(s, spv::OpBitwiseOr, u, control, Select(s, u, overflow, ConstantU32(s, 1u << 30), zero));
+	control = Select(s, u, orphaned,
+	    Binary(s, spv::OpBitwiseAnd, u, control, ConstantU32(s, ~(1u << 29))), control);
+	// An overflowed stack makes the shader continue from the node's parent, whose link it loads from
+	// memory next to the tree. A page not cached yet reads as zero, which starts the walk over; the
+	// dispatch would never end, so the page would never be cached, and the device is lost. Past a
+	// count no real walk reaches the stack reads as empty, which ends the walk. The page is there
+	// from the next fault report on.
+	const auto popped = StackPop(s, memory, control, capacity);
+	constexpr uint32_t MaxBvhSteps = 4096;
+	const auto steps = s.builder.DefineGlobalVariable(
+	    TypePointer(s, spv::StorageClassPrivate, u), spv::StorageClassPrivate, zero);
+	const auto step = Unary(s, spv::OpLoad, u, steps);
+	s.builder.AddFunction(spv::OpStore, steps, Binary(s, spv::OpIAdd, u, step, one));
+	const auto ended = Binary(s, spv::OpUGreaterThanEqual, b, step, ConstantU32(s, MaxBvhSteps));
+	const auto member = [&](uint32_t index) {
+		const auto value = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpCompositeExtract, u, value, popped, index);
+		return value;
+	};
+	const auto stack = Select(s, u, ended,
+	    Binary(s, spv::OpBitwiseAnd, u, control, ConstantU32(s, 0x1fffffff)), member(0));
+	const auto next = Select(s, u, ended, ConstantU32(s, 0xfffffffe), member(1));
+	s.builder.AddFunction(spv::OpReturnValue, Pair(s, stack, next));
 	s.builder.AddFunction(spv::OpFunctionEnd);
 	if (local) s.lds_variable = old_lds;
 	if (buffer) s.lds_base_dwords = old_base;

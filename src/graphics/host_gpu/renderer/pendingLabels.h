@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PENDINGLABELS_H_
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -85,6 +86,7 @@ public:
 		if (!label->elided) {
 			label->elided = true;
 			m_elided.fetch_add(1, std::memory_order_release);
+			NoteElided(*label);
 		}
 		return true;
 	}
@@ -99,6 +101,9 @@ public:
 	// Overlays the elided labels onto `size` bytes read from `address`, in recording order: what
 	// the memory holds once they are stored.
 	void PatchElided(uint64_t address, uint64_t size, void* data) const {
+		if (!MayBeElided(address, size)) {
+			return;
+		}
 		std::lock_guard lock(m_mutex);
 		for (const auto& label: m_labels) {
 			if (!label.elided || !Overlaps(label, address, size)) {
@@ -118,7 +123,7 @@ public:
 
 	// The latest submission an elided label overlapping the range completes with; 0 if none.
 	[[nodiscard]] uint64_t ElidedTick(uint64_t address, uint64_t size) const {
-		if (!HasElided()) {
+		if (!HasElided() || !MayBeElided(address, size)) {
 			return 0;
 		}
 		std::lock_guard lock(m_mutex);
@@ -209,6 +214,55 @@ public:
 	static constexpr size_t STORED_CAPACITY = size_t {1} << 16u;
 
 private:
+	// The pages of the elided labels, a superset: most reads of the GPU thread touch none of them
+	// and then need neither the lock nor the list. Only the thread that elides waits (the GPU
+	// thread) uses it, so it needs no synchronization of its own.
+	static constexpr uint32_t PageShift  = 12;
+	static constexpr uint32_t PageBits   = 1024;
+	static constexpr uint32_t PageRefill = 32;
+
+	static uint32_t PageBit(uint64_t page) noexcept {
+		return static_cast<uint32_t>((page * 0x9e3779b97f4a7c15ull) >> 54u);
+	}
+	void AddElidedPages(const Label& label) {
+		for (auto page = label.address >> PageShift;
+		     page <= (label.address + label.size - 1u) >> PageShift; page++) {
+			const auto bit = PageBit(page);
+			m_elided_pages[bit / 64u] |= uint64_t {1} << (bit % 64u);
+		}
+	}
+	// Under m_mutex. Now and then the pages of stored labels are dropped.
+	void NoteElided(const Label& label) {
+		if (++m_elided_since_refill < PageRefill) {
+			AddElidedPages(label);
+			return;
+		}
+		m_elided_since_refill = 0;
+		m_elided_pages        = {};
+		for (const auto& other: m_labels) {
+			if (other.elided) {
+				AddElidedPages(other);
+			}
+		}
+	}
+	[[nodiscard]] bool MayBeElided(uint64_t address, uint64_t size) const {
+		if (size == 0) {
+			return false;
+		}
+		const auto first = address >> PageShift;
+		const auto last  = (address + size - 1u) >> PageShift;
+		if (last - first >= 64u) {
+			return true;
+		}
+		for (auto page = first; page <= last; page++) {
+			const auto bit = PageBit(page);
+			if ((m_elided_pages[bit / 64u] >> (bit % 64u) & 1u) != 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	static bool Overlaps(const Label& label, uint64_t address, uint64_t size) noexcept {
 		return address < label.address + label.size && label.address < address + size;
 	}
@@ -256,6 +310,8 @@ private:
 	std::vector<StoredValue>        m_stored  = std::vector<StoredValue>(STORED_CAPACITY);
 	uint64_t                        m_last_id = 0;
 	std::atomic<uint32_t>           m_elided {0};
+	std::array<uint64_t, PageBits / 64u> m_elided_pages {};
+	uint32_t                        m_elided_since_refill = 0;
 };
 
 } // namespace Libs::Graphics

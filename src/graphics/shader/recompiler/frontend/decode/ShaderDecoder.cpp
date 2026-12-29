@@ -392,7 +392,10 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 	program.code = code;
 	program.has_swap_pc = false;
 
-	std::vector<bool> branch_targets;
+	// A branch may lead past an S_ENDPGM, also over code only a conditional debug branch enters.
+	// Such code may itself end by branching back.
+	uint32_t last_target = 0;
+	bool     ended       = false;
 	for (uint32_t word_index = 0; word_index < code.size();) {
 		program.instructions.emplace_back();
 		DecodeInstruction(code, word_index, program.instructions.back());
@@ -402,14 +405,12 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 		word_index += inst.word_count;
 
 		if (IsDirectBranch(inst.opcode)) {
-			const auto target_index = inst.branch_target / sizeof(uint32_t);
-			if (branch_targets.empty()) {
-				branch_targets.resize(code.size());
-			}
-			branch_targets[target_index] = true;
+			const auto target = static_cast<uint32_t>(inst.branch_target / sizeof(uint32_t));
+			if (target < code.size()) last_target = std::max(last_target, target);
 		}
-		if (inst.opcode == Opcode::S_ENDPGM &&
-		    (word_index >= code.size() || branch_targets.empty() || !branch_targets[word_index])) {
+		ended |= inst.opcode == Opcode::S_ENDPGM;
+		if ((inst.opcode == Opcode::S_ENDPGM || (ended && inst.opcode == Opcode::S_BRANCH)) &&
+		    (word_index >= code.size() || last_target < word_index)) {
 			return;
 		}
 	}

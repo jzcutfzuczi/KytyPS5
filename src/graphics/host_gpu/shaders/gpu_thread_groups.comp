@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Turns the thread counts of an indirect dispatch into workgroup counts (ThreadGroups). The
+// record lies in a ring at a fixed address, at the 256-byte unit the dispatch passes as its base
+// workgroup X, so the shader takes no descriptors and no push constants.
+
+layout(local_size_x = 1) in;
+
+layout(constant_id = 0) const uint RingLow  = 0;
+layout(constant_id = 1) const uint RingHigh = 0;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Record {
+	uvec2 threads;     // address of the guest's three thread counts
+	uvec2 extents;     // address that receives a copy of them, or zero
+	uvec4 group_size;
+	uvec4 max_groups;
+	uvec4 groups;      // the result
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+	uint v[];
+};
+
+void main() {
+	uint       carry;
+	const uint low    = uaddCarry(RingLow, gl_WorkGroupID.x * 256u, carry);
+	Record     record = Record(uvec2(low, RingHigh + carry));
+	Words      source = Words(record.threads);
+	const uvec3 threads = uvec3(source.v[0], source.v[1], source.v[2]);
+	const uvec3 size    = record.group_size.xyz;
+	uvec3 groups = threads / size + uvec3(notEqual(threads % size, uvec3(0u)));
+	// More workgroups than the device takes is invalid usage: such a dispatch is skipped.
+	if (any(greaterThan(groups, record.max_groups.xyz))) {
+		groups = uvec3(0u);
+	}
+	record.groups = uvec4(groups, 0u);
+	if (record.extents != uvec2(0u)) {
+		Words target = Words(record.extents);
+		target.v[0] = threads.x;
+		target.v[1] = threads.y;
+		target.v[2] = threads.z;
+	}
+}

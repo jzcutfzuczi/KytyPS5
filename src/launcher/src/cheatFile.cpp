@@ -11,10 +11,16 @@
 #include <QSet>
 #include <QXmlStreamReader>
 
+#if defined(_WIN32)
+#include <windows.h>
+
+#include <bcrypt.h>
+#else
 extern "C" {
 #include <libavutil/aes.h>
 #include <libavutil/mem.h>
 }
+#endif
 
 namespace Cheats {
 
@@ -50,11 +56,27 @@ void Decrypt(QByteArray* data) {
 	static const uint8_t key[] = "304c6528f659c766110239a51cl5dd9c";
 	uint8_t              iv[]  = "u@}kzW2u[u(8DWar";
 	*data                      = QByteArray::fromBase64(*data);
-	auto* aes                  = av_aes_alloc();
 	auto* blocks               = reinterpret_cast<uint8_t*>(data->data());
+#if defined(_WIN32)
+	const auto         size = static_cast<ULONG>(data->size() / 16 * 16);
+	ULONG              done = 0;
+	BCRYPT_ALG_HANDLE  algorithm = nullptr;
+	BCRYPT_KEY_HANDLE  cipher    = nullptr;
+	// The default chaining mode is CBC. A failure leaves data that is no XML.
+	if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_AES_ALGORITHM, nullptr, 0) >= 0) {
+		if (BCryptGenerateSymmetricKey(algorithm, &cipher, nullptr, 0, const_cast<uint8_t*>(key),
+		                               32, 0) >= 0) {
+			BCryptDecrypt(cipher, blocks, size, nullptr, iv, 16, blocks, size, &done, 0);
+			BCryptDestroyKey(cipher);
+		}
+		BCryptCloseAlgorithmProvider(algorithm, 0);
+	}
+#else
+	auto* aes = av_aes_alloc();
 	av_aes_init(aes, key, 256, 1);
 	av_aes_crypt(aes, blocks, blocks, static_cast<int>(data->size() / 16), iv, 1);
 	av_free(aes);
+#endif
 }
 
 } // namespace

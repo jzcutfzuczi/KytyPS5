@@ -112,6 +112,29 @@ struct MemoryInfo {
 		        (opcode == ValueOpcode::StoreBufferU8 && data_bits == 8u));
 	}
 
+	// A V# the shader assembles itself also takes raw DWORD x2/x3/x4 stores, a DWORD at a time,
+	// and 32-bit integer atomics.
+	[[nodiscard]] bool SupportsAssembledBufferStore(ValueOpcode opcode) const {
+		switch (opcode) {
+			case ValueOpcode::BufferAtomicSwap32:
+			case ValueOpcode::BufferAtomicCmpSwap32:
+			case ValueOpcode::BufferAtomicIAdd32:
+			case ValueOpcode::BufferAtomicISub32:
+			case ValueOpcode::BufferAtomicSMin32:
+			case ValueOpcode::BufferAtomicUMin32:
+			case ValueOpcode::BufferAtomicSMax32:
+			case ValueOpcode::BufferAtomicUMax32:
+			case ValueOpcode::BufferAtomicAnd32:
+			case ValueOpcode::BufferAtomicOr32:
+			case ValueOpcode::BufferAtomicXor32: return !typed && !formatted && data_bits == 32u;
+			default: break;
+		}
+		return SupportsIndirectBufferStore(opcode) ||
+		       (!typed && !formatted && data_bits == 32u &&
+		        (opcode == ValueOpcode::StoreBufferU32x2 || opcode == ValueOpcode::StoreBufferU32x3 ||
+		         opcode == ValueOpcode::StoreBufferU32x4));
+	}
+
 	bool operator==(const MemoryInfo& other) const = default;
 };
 
@@ -628,6 +651,11 @@ struct ShaderInfo {
 	std::vector<SampledResourcePair> sampled_pairs;
 	std::vector<std::array<uint32_t, 2>> address_bases; // Flattened SRT slots of global bases.
 	std::vector<std::array<uint32_t, 2>> user_address_bases; // User data dwords of global bases.
+	// The same for the memory behind V#s the shader assembles, and whether it stores there.
+	std::vector<std::array<uint32_t, 3>> assembled_bases;
+	std::vector<std::array<uint32_t, 3>> user_assembled_bases;
+	// Stores to guest memory whose target none of the storing assembled bases names.
+	bool                             unlisted_address_writes = false;
 	std::array<uint32_t, 2>          ray_query_tlas {}; // Flattened SRT slots of the TLAS header.
 	std::vector<StageInput>          inputs;
 	std::vector<StageOutput>         outputs;

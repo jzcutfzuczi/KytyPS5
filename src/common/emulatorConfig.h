@@ -42,6 +42,11 @@ enum class ShaderSimplification { Full, NoLoads, NoPeephole, NoCse, NoSink, Off 
 // to the size where that is faster than a GPU copy on this host (measured at startup).
 enum class InPlaceReadbacks { Auto, On, Off };
 
+// --readback-buffers, only where host-readable buffers are limited (MappedBufferBudget). First:
+// the first ones created get the room. Window, Memory: those the guest reads back often, in the
+// small mappable part of device memory or in cached host memory.
+enum class ReadbackBuffers { First, Window, Memory };
+
 // --mesh-layer-windows: draw layered mesh draws in windows of 8 layers. Auto does so where a
 // startup probe finds that the driver keeps only the low 3 bits of a mesh shader's Layer.
 enum class MeshLayerWindows { Auto, On, Off };
@@ -96,6 +101,7 @@ struct ConfigOptions {
 	std::filesystem::path  dlss_folder;
 	uint32_t               dlss_preset                 = 0; // 0 is the model default
 	std::filesystem::path  fsr_folder;
+	bool                   frame_generation_enabled    = false;
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
 	bool                   network_connected           = false;
@@ -174,6 +180,9 @@ struct ConfigOptions {
 	std::filesystem::path  export_pipeline_list;
 	std::filesystem::path  import_pipeline_list;
 	uint32_t               lookahead_threads               = 2;
+	// MiB of host-readable game buffers (MappedBufferBudget); UINT32_MAX: auto.
+	uint32_t               mapped_buffer_limit_mib         = UINT32_MAX;
+	ReadbackBuffers        readback_buffers                = ReadbackBuffers::Memory;
 	uint32_t               prepare_threads                 = 2;
 	bool                   tessellation_enabled        = false;
 	// Guest occlusion queries count samples on the GPU (--no-occlusion-queries: always visible).
@@ -270,6 +279,7 @@ PssrUpscaler GetPssrUpscaler();
 const std::filesystem::path& GetDlssFolder();
 uint32_t GetDlssPreset();
 const std::filesystem::path& GetFsrFolder();
+bool     FrameGenerationEnabled();
 bool     AmdCpuEnabled();
 bool     GuestTscEnabled();
 bool     IsNetworkConnected();
@@ -334,6 +344,8 @@ bool                  VulkanRecordingThreadEnabled();
 std::filesystem::path ExportPipelineListPath();
 std::filesystem::path ImportPipelineListPath();
 uint32_t LookaheadThreads();
+uint32_t MappedBufferLimitMiB();
+ReadbackBuffers GetReadbackBuffers();
 uint32_t PrepareThreads();
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();

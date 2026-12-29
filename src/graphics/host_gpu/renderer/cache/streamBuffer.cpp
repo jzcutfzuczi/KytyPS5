@@ -79,8 +79,8 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 } // namespace
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool host_readable,
-               MemoryReclaim::Rule rule)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+               HostAccess host_access, MemoryReclaim::Rule rule)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -99,8 +99,19 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
 	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-	const bool want_mapping        = host_readable && usage == MemoryUsage::DeviceLocal;
-	if (want_mapping) {
+	auto& budget =
+	    host_access == HostAccess::Memory ? graphics.readback_buffers : graphics.mapped_buffers;
+	const bool want_mapping = host_access != HostAccess::None &&
+	                          usage == MemoryUsage::DeviceLocal && budget.Reserve(size);
+	m_host_access = want_mapping ? host_access : HostAccess::None;
+	if (m_host_access == HostAccess::Memory) {
+		allocation_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		allocation_info.flags |=
+		    VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+		                                VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+	} else if (want_mapping) {
 		allocation_info.flags |=
 		    VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
 		allocation_info.requiredFlags =
@@ -119,7 +130,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	auto              pooled_info   = allocation_info;
 	const auto        allocate      = [&] {
 		uint32_t memory_type = UINT32_MAX;
-		if (device_side && graphics.memory_priority_enabled &&
+		if (device_side && m_host_access != HostAccess::Memory && graphics.memory_priority_enabled &&
 		    vmaFindMemoryTypeIndexForBufferInfo(graphics.allocator, native_info, &allocation_info,
 		                                        &memory_type) != VK_SUCCESS) {
 			memory_type = UINT32_MAX;
@@ -142,6 +153,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	auto result = allocate();
 	if (result != vk::Result::eSuccess && want_mapping) {
 		// No mappable device-local memory, or no budget left in it: an ordinary device buffer.
+		budget.Release(size);
+		m_host_access         = HostAccess::None;
+		allocation_info.usage = AllocationUsage(usage);
 		allocation_info.flags &=
 		    ~(VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
 		allocation_info.requiredFlags = 0;
@@ -157,7 +171,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		graphics.LogMemoryBudget();
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
-	if (device_side) {
+	if (device_side && m_host_access != HostAccess::Memory) {
 		m_memory =
 		    graphics.TrackAllocation(m_allocation, memory_class, pooled_info.pool != nullptr);
 	}
@@ -178,6 +192,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 	// Counted for the caches' buffers only: rings and staging may live in host memory by design.
 	m_host_placed = usage == MemoryUsage::DeviceLocal && cpu_address != 0 &&
+	                m_host_access != HostAccess::Memory &&
 	                (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0;
 	if (m_host_placed) {
 		auto& totals = MemoryReclaim::Count();
@@ -209,6 +224,12 @@ void Buffer::DestroyHandle() {
 		m_graphics->device_addresses.Remove(m_directory_handle, m_scheduler->CurrentTick());
 		m_graphics->UntrackAllocation(m_memory, MemoryPriority::Class::Pinned);
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
+		if (m_host_access != HostAccess::None) {
+			(m_host_access == HostAccess::Memory ? m_graphics->readback_buffers
+			                                     : m_graphics->mapped_buffers)
+			    .Release(m_size);
+			m_host_access = HostAccess::None;
+		}
 		m_buffer     = nullptr;
 		m_allocation = nullptr;
 		m_memory     = nullptr;
@@ -719,7 +740,7 @@ StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignme
 		return {this, mapped, offset, nullptr};
 	}
 	auto owner = std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size,
-	                                      false, rule);
+	                                      HostAccess::None, rule);
 	if (owner->Handle() == nullptr) {
 		return {nullptr, nullptr, 0, nullptr};
 	}

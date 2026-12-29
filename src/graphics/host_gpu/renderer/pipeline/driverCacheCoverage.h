@@ -39,6 +39,18 @@ namespace Libs::Graphics::DriverCacheCoverage {
 	return prefix + std::string(driver_cache_signature);
 }
 
+// What the record names: the emulator build and how many entries were recorded when the cache data
+// was taken. A session that ends without a save (a crash) has recorded entries whose pipelines the
+// file lacks; the next boot then builds them instead of the game at their first use. Zero (unknown)
+// for an unknown build.
+[[nodiscard]] constexpr uint64_t Key(uint64_t build, uint64_t recorded) {
+	if (build == 0) {
+		return 0;
+	}
+	const uint64_t key = build ^ ((recorded + 1u) * 0x9e3779b97f4a7c15ull);
+	return key != 0 ? key : 1;
+}
+
 // The emulator build the record names; none for a missing, damaged or foreign file.
 [[nodiscard]] inline std::optional<uint64_t> Load(const std::filesystem::path& path,
                                                   std::string_view             signature) {

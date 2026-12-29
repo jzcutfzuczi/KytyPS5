@@ -319,6 +319,7 @@ void TestLayoutHold() {
     table.images.push_back({{}, 0, 100u + i, 200 * MiB, true});
   }
   Hold::Holds<uint32_t> holds;
+  holds.SetCap(512 * MiB);
   auto lookup = table.Lookup();
   const auto keep = [&](uint32_t id, uint64_t frame) {
     auto &image = table.images[id];
@@ -407,6 +408,7 @@ void TestHoldReturns() {
     table.images.push_back({{}, 0, 100u + i, 300 * MiB, true});
   }
   Hold::Holds<uint32_t> holds;
+  holds.SetCap(512 * MiB);
   auto lookup = table.Lookup();
   const auto keep = [&](uint32_t id, uint64_t frame) {
     auto &image = table.images[id];
@@ -425,7 +427,7 @@ void TestHoldReturns() {
   Check(!keep(2, 12) &&
             table.images[2].state.reason == Hold::ReleaseReason::Cap,
         "an image larger than the cap: released by the cap");
-  holds.SetCap(Hold::CapBytes);
+  holds.SetCap(512 * MiB);
   holds.Update(13, false, UINT64_MAX, lookup);
   Check(table.images[1].state.reason == Hold::ReleaseReason::Short,
         "memory short: reason Short");

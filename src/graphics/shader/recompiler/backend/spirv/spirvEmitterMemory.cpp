@@ -1299,7 +1299,7 @@ std::pair<uint32_t, uint32_t> ResolveBdaStore(EmitterState& state, uint32_t addr
 // A raw store through a GPU-selected V#: the same address and bounds rules as an indirect load,
 // written through the device address of the selected buffer. A byte or short is merged into its
 // DWORD atomically, as for a bound buffer. The lane, bounds and residency conditions share one
-// branch for the fault and one for the store.
+// branch for the fault and one for the store. A wide store writes each DWORD that is in bounds.
 void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t bits) {
 	auto&      state  = ctx.state;
 	const auto buffer = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst), false);
@@ -1308,6 +1308,30 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t b
 	const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 	                            ConstantU64(state, ~uint64_t {3}));
 	const auto data    = ctx.Arg(inst, inst.NumArgs() - 2);
+	if (const auto components = IR::BufferComponentCount(inst.GetOpcode()); components > 1u) {
+		const auto active = AndCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), valid_format);
+		for (uint32_t component = 0; component < components; ++component) {
+			const auto address = component == 0u ? aligned
+			                                     : Binary(state, spv::OpIAdd, TypeU64(state), aligned,
+			                                              ConstantU64(state, component * 4u));
+			const auto [resident, bda] = ResolveBdaStore(
+			    state, address,
+			    AndCondition(state, active,
+			                 IndirectBufferInBounds(state, buffer, component * 4u,
+			                                        ConstantU32(state, 4u), false)));
+			EmitIfCondition(state, resident, [&]() {
+				const auto word = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, data,
+				                          component);
+				const auto pointer = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
+				                          pointer, bda);
+				state.builder.AddFunction(spv::OpStore, pointer, word, spv::MemoryAccessAlignedMask,
+				                          static_cast<uint32_t>(sizeof(uint32_t)));
+			});
+		}
+		return;
+	}
 	const auto wanted =
 	    AndCondition(state, ctx.Arg(inst, inst.NumArgs() - 1),
 	                 AndCondition(state, valid_format,
@@ -1341,6 +1365,32 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t b
 			                     Unary(state, spv::OpNot, TypeU32(state), mask)),
 			              value);
 		});
+	});
+}
+
+// A 32-bit atomic through a GPU-selected V#, under the rules of a store; it returns zero where it
+// is not performed.
+uint32_t EmitIndirectBufferAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state  = ctx.state;
+	const auto buffer = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst), false);
+	const auto wanted = AndCondition(
+	    state, ctx.Arg(inst, inst.NumArgs() - 1),
+	    AndCondition(
+	        state,
+	        Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0)),
+	        IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, 4u), false)));
+	const auto [resident, bda] = ResolveBdaStore(
+	    state,
+	    Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
+	           ConstantU64(state, ~uint64_t {3})),
+	    wanted);
+	return EmitValueOrZeroIfCondition(state, resident, [&]() {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
+		                          bda);
+		const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
+		EmitAtomicMemoryBarrier(state, IR::ResourceKind::Buffer);
+		return old;
 	});
 }
 
@@ -2068,6 +2118,7 @@ void DefineGetBdaPointer(EmitterState& state) {
 
 uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& mem = ctx.Memory(inst);
+	if (mem.kind == IR::ResourceKind::IndirectBuffer) return EmitIndirectBufferAtomic32(ctx, inst);
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
 		const auto scope =
 		    mem.kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;

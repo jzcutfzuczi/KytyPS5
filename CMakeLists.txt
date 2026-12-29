@@ -455,12 +455,18 @@ function(add_gpu_blit_shader shader_name shader_file)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
+add_gpu_blit_shader(gpu_blit_clear_layers gpu_blit_clear_layers.vert)
+add_gpu_blit_shader(gpu_blit_clear_layers_float gpu_blit_clear_layers.frag -DCOLOR=vec4 -DFROM_BITS=uintBitsToFloat)
+add_gpu_blit_shader(gpu_blit_clear_layers_uint gpu_blit_clear_layers.frag -DCOLOR=uvec4 -DFROM_BITS=uvec4)
+add_gpu_blit_shader(gpu_blit_clear_layers_sint gpu_blit_clear_layers.frag -DCOLOR=ivec4 -DFROM_BITS=ivec4)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
+add_gpu_blit_shader(gpu_frame_edge_guard gpu_frame_edge_guard.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
 add_gpu_blit_shader(gpu_buffer_scatter gpu_buffer_scatter.comp)
+add_gpu_blit_shader(gpu_thread_groups gpu_thread_groups.comp)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 add_gpu_blit_shader(gpu_mesh_layer_probe_mesh gpu_mesh_layer_probe.mesh --target-env spirv1.5)
@@ -951,6 +957,11 @@ add_executable(in_place_readbacks_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(in_place_readbacks_tests PRIVATE ${inc_headers})
 
+add_executable(mapped_buffer_budget_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/MappedBufferBudgetTests.cpp"
+)
+target_include_directories(mapped_buffer_budget_tests PRIVATE ${inc_headers})
+
 add_executable(extent_report_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ExtentReportTests.cpp"
 )
@@ -1101,7 +1112,9 @@ if (WIN32)
 	add_executable(fsr_tests EXCLUDE_FROM_ALL
 		"${KYTY_TESTS_DIR}/FsrTests.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp")
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp"
+		"${gpu_blit_generated_dir}/gpu_frame_edge_guard_spv.h")
 	target_link_libraries(fsr_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
 	target_include_directories(fsr_tests PRIVATE ${inc_headers})
 endif()
@@ -1231,6 +1244,7 @@ if(BUILD_TESTING)
 	add_test(NAME memory_priority COMMAND $<TARGET_FILE:memory_priority_tests>)
 	add_test(NAME subgroup_plan COMMAND $<TARGET_FILE:subgroup_plan_tests>)
 	add_test(NAME in_place_readbacks COMMAND $<TARGET_FILE:in_place_readbacks_tests>)
+	add_test(NAME mapped_buffer_budget COMMAND $<TARGET_FILE:mapped_buffer_budget_tests>)
 	add_test(NAME extent_report COMMAND $<TARGET_FILE:extent_report_tests>)
 	add_test(NAME device_fault COMMAND $<TARGET_FILE:device_fault_tests>)
 	add_test(NAME command_log COMMAND $<TARGET_FILE:command_log_tests>)
@@ -1425,6 +1439,7 @@ if(BUILD_TESTING)
 		memory_priority_tests
 		subgroup_plan_tests
 		in_place_readbacks_tests
+		mapped_buffer_budget_tests
 		extent_report_tests
 		device_fault_tests
 		command_log_tests

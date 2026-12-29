@@ -9,6 +9,7 @@
 #include "configurationEditDialog.h"
 #include "configurationItem.h"
 #include "gameContent.h"
+#include "gameTuning.h"
 #include "gameViews.h"
 #include "inputMappingDialog.h"
 #include "mainDialog.h"
@@ -392,6 +393,8 @@ void ConfigurationListWidget::ReadSettings() {
 	s->beginGroup(CONF_GLOBAL);
 	if (!s->childKeys().isEmpty()) {
 		m_global_info.ReadSettings(s.get());
+	} else {
+		GameTuning::Recommend(m_global_info, QCoreApplication::applicationDirPath());
 	}
 	m_global_info.controller.ReadSettings(s.get());
 	s->endGroup();
@@ -758,7 +761,11 @@ void ConfigurationListWidget::ScanGameDirectory() {
 
 		scan_archives(root, root);
 		QList<QDir> pending_dirs;
-		const auto  root_subdirs =
+		// The folder of a game itself may be listed, too.
+		if (root.exists(eboot_name)) {
+			pending_dirs.append(root);
+		}
+		const auto root_subdirs =
 		    root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
 		for (const auto& subdir: root_subdirs) {
 			pending_dirs.append(QDir(subdir.absoluteFilePath()));

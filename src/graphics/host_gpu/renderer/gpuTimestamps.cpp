@@ -235,6 +235,7 @@ void GpuTimestamps::Submitted(uint64_t tick, int64_t submit_ns,
 
 void GpuTimestamps::Collect() {
 	const auto known = m_master.KnownGpuTick();
+	const auto now   = NowNs(); // After `known`: its submissions completed before.
 	for (uint64_t tick = m_collected + 1; tick <= known; tick++) {
 		auto& slot = SlotOf(tick);
 		if (slot.tick != tick || !slot.ended || !slot.submitted) {
@@ -258,15 +259,27 @@ void GpuTimestamps::Collect() {
 			m_wrap_ns += DeviceNs(m_valid_mask) + static_cast<uint64_t>(m_period_ns);
 		}
 		m_last_raw = begin;
+		slot.host_begin_ns = HostNs(begin);
+		slot.host_end_ns   = HostNs(data[1]);
+		if (slot.host_begin_ns && slot.host_end_ns) {
+			// No submission ends after its completion was seen or starts before it was submitted.
+			const auto start = *slot.host_begin_ns + m_host_offset_ns;
+			const auto end   = *slot.host_end_ns + m_host_offset_ns;
+			if (end > now) {
+				m_host_offset_ns -= end - now;
+			} else if (start < slot.submit_ns) {
+				m_host_offset_ns += std::min(slot.submit_ns - start, now - end);
+			}
+		}
 		Common::GpuTiming::Submission submission;
 		submission.submit_ns     = slot.submit_ns;
 		submission.gpu_begin_ns  = m_wrap_ns + DeviceNs(begin);
 		submission.gpu_end_ns    = submission.gpu_begin_ns + DeviceNs(span);
-		submission.host_begin_ns = HostNs(begin);
+		if (slot.host_begin_ns) {
+			submission.host_begin_ns = *slot.host_begin_ns + m_host_offset_ns;
+		}
 		submission.reason        = slot.reason;
 		submission.commands      = slot.commands;
-		slot.host_begin_ns       = submission.host_begin_ns;
-		slot.host_end_ns         = HostNs(data[1]);
 		m_accumulator.AddSubmission(submission);
 	}
 	m_collected = std::max(m_collected, known);
@@ -283,7 +296,7 @@ void GpuTimestamps::RecordEndLatency(uint64_t tick, bool label, int64_t floor_ns
 	if (slot.tick != tick || tick > m_collected || !slot.host_end_ns) {
 		return;
 	}
-	const auto latency = now - std::max(*slot.host_end_ns, floor_ns);
+	const auto latency = now - std::max(*slot.host_end_ns + m_host_offset_ns, floor_ns);
 	if (label) {
 		m_accumulator.AddLabel(latency);
 	} else {

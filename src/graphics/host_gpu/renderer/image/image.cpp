@@ -758,11 +758,6 @@ vk::ImageView Image::FindBlockLayerCopyView(const ImageViewInfo& view) {
 		added.shadow           = UsesBcStorageShadow(view);
 		added.image =
 		    std::make_unique<Image>(m_graphics, m_scheduler, layers, MemoryPriority::Class::Target);
-		added.staging = std::make_unique<Buffer>(
-		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
-		    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
-		    uint64_t {layers.extent.width} * layers.extent.height * layers.extent.depth *
-		        texel_size * view.layer_count);
 		if (added.shadow) {
 			DeviceDiagnostics::BcStorageShadows().AddShadow();
 		}
@@ -825,30 +820,36 @@ void Image::ReturnBlockLayerCopies() {
 }
 
 void Image::CopyBlockLayers(BlockLayerCopy& copy, bool to_copy) {
-	const vk::BufferImageCopy own {
-	    0,
-	    0,
-	    0,
-	    {vk::ImageAspectFlagBits::eColor, copy.level, copy.base_layer, copy.layer_count},
-	    {},
-	    {std::max(backing.extent.width >> copy.level, 1u),
-	     std::max(backing.extent.height >> copy.level, 1u), copy.image->info.extent.depth}};
-	const vk::BufferImageCopy layers {0,  0,
-	                                  0,  {vk::ImageAspectFlagBits::eColor, 0, 0, copy.layer_count},
-	                                  {}, copy.image->info.extent};
-	const auto                staging = copy.staging->Handle();
-	const auto                size    = copy.staging->Size();
-	m_copying_block_layers            = true;
+	// A block of this image and a texel of the copy have the same size, so the images copy
+	// directly. The extent counts texels of the source: whole blocks here, one per block there.
+	const vk::ImageSubresourceLayers own {vk::ImageAspectFlagBits::eColor, copy.level,
+	                                      copy.base_layer, copy.layer_count};
+	const vk::ImageSubresourceLayers layers {vk::ImageAspectFlagBits::eColor, 0, 0,
+	                                         copy.layer_count};
+	const auto&                      blocks = copy.image->info.extent;
+	auto&                            source      = to_copy ? *this : *copy.image;
+	auto&                            destination = to_copy ? *copy.image : *this;
+	vk::ImageCopy                    region {};
+	region.srcSubresource = to_copy ? own : layers;
+	region.dstSubresource = to_copy ? layers : own;
+	region.extent = to_copy ? vk::Extent3D {std::max(backing.extent.width >> copy.level, 1u),
+	                                        std::max(backing.extent.height >> copy.level, 1u),
+	                                        blocks.depth}
+	                        : vk::Extent3D {blocks.width, blocks.height, blocks.depth};
 	if (copy.shadow) {
-		DeviceDiagnostics::BcStorageShadows().AddCopy(!to_copy, size);
+		DeviceDiagnostics::BcStorageShadows().AddCopy(
+		    !to_copy, uint64_t {blocks.width} * blocks.height * blocks.depth *
+		                  copy.image->info.bytes_per_block * copy.layer_count);
 	}
-	if (to_copy) {
-		Download({&own, 1}, staging, 0, size);
-		copy.image->Upload({&layers, 1}, staging, 0, size);
-	} else {
-		copy.image->Download({&layers, 1}, staging, 0, size);
-		Upload({&own, 1}, staging, 0, size);
-	}
+	m_copying_block_layers = true;
+	m_scheduler.EndRendering();
+	auto command = m_scheduler.Current().Handle();
+	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+	               command);
+	destination.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
+	                    {}, command);
+	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
+	                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal, region);
 	m_copying_block_layers = false;
 }
 

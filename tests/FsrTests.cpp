@@ -1,6 +1,7 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+#include "graphics/host_gpu/vulkanRecording.h"
 
 #include <api/include/vk/ffx_api_vk.h>
 #include <cstdint>
@@ -8,6 +9,14 @@
 #include <optional>
 #include <tuple>
 #include <upscalers/include/ffx_upscale.h>
+
+// Nothing is recorded here: queued calls run at once.
+namespace Libs::Graphics::VulkanRecording {
+void Drain() {}
+bool EnqueueOrdered(void (*)(const void*), const void*, size_t) {
+	return false;
+}
+} // namespace Libs::Graphics::VulkanRecording
 
 namespace {
 

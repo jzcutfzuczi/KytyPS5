@@ -8908,6 +8908,97 @@ void TestKeySearchDepthServes() {
   Check(current == compiled, "widening did not take the prior deeper search");
 }
 
+// Saros (PPSA07631) in PS5 Pro mode, CS 0x530b0155baadeb33 and 0x3a6c104b5d3366e3: an
+// acceleration-structure build assembles the V# of its output from an address, a stride and a
+// GPU-read record count. Stores through it go to its device address.
+void TestAssembledStoreDescriptor() {
+  const auto make = [](ValueOpcode op, uint32_t format, bool stride) {
+    auto fixture = std::make_unique<Fixture>();
+    auto &f = *fixture;
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto count = f.Emit(
+        ValueOpcode::ReadFirstLane,
+        {f.Emit(ValueOpcode::LoadBufferU32,
+                {f.Buffer({f.UserData(0), f.UserData(1), f.UserData(2), f.UserData(3)}), lane,
+                 Value(0u), Value(0u), Value(true)},
+                f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x10u)),
+         Value(true)});
+    const auto base = f.Emit(ValueOpcode::IAdd32, {f.UserData(4), count});
+    const auto high = stride ? f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(5), Value(0x40000u)})
+                             : f.Emit(ValueOpcode::IAdd32, {f.UserData(5), count});
+    const auto components = BufferComponentCount(op);
+    Value data = Value(7u);
+    if (components == 2u)
+      data = f.Emit(ValueOpcode::CompositeConstructU32x2, {data, data});
+    f.Emit(op,
+           {f.Buffer({base, high, count, Value(format)}), lane, Value(0u), Value(0u), data,
+            Value(true)},
+           f.AddMemory({.kind = ResourceKind::Buffer,
+                        .data_dwords = components,
+                        .component_count = components,
+                        .idxen = true},
+                       0xe80u));
+    return fixture;
+  };
+  for (const auto op : {ValueOpcode::StoreBufferU32, ValueOpcode::StoreBufferU32x2,
+                        ValueOpcode::BufferAtomicIAdd32, ValueOpcode::BufferAtomicOr32}) {
+    auto fixture = make(op, 0x16204u, true);
+    fixture->PlanAndTrack();
+    Check(fixture->program.has_address_writes &&
+              !fixture->program.info.unlisted_address_writes &&
+              fixture->program.memory_info.back().kind == ResourceKind::IndirectBuffer &&
+              fixture->program.info.buffers.size() == 1u,
+          "assembled store descriptor was not written through its device address");
+    Check(fixture->program.info.user_assembled_bases ==
+              std::vector<std::array<uint32_t, 3>> {{4u, 5u, 1u}},
+          "assembled store descriptor lost the base its dispatch caches");
+  }
+  {
+    // Both sides of a branch assemble the V#, and the store takes the merged words.
+    namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+    Fixture f;
+    auto *entry = f.block, *left = f.AddBlock(), *right = f.AddBlock(), *merge = f.AddBlock();
+    const auto low = f.UserData(4), high = f.UserData(5), other_low = f.UserData(6),
+               other_high = f.UserData(7), lane = f.Emit(ValueOpcode::LaneId);
+    entry->SetCondition(f.Emit(ValueOpcode::IEqual32, {f.UserData(8), Value(0u)}));
+    entry->AddBranch(left);
+    entry->AddBranch(right);
+    entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                         .true_block = left, .false_block = right};
+    for (auto *from : {left, right}) {
+      from->AddBranch(merge);
+      from->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+    }
+    const auto left_high = f.Emit(ValueOpcode::BitwiseOr32, {high, Value(0x40000u)}, 0, left);
+    const auto right_high =
+        f.Emit(ValueOpcode::BitwiseOr32, {other_high, Value(0x40000u)}, 0, right);
+    f.block = merge;
+    const auto join = [&](Value from_left, Value from_right) {
+      auto &phi = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+      phi.AddPhiOperand(left, from_left);
+      phi.AddPhiOperand(right, from_right);
+      return Value(&phi);
+    };
+    const auto base = join(low, other_low), word = join(left_high, right_high);
+    f.Emit(ValueOpcode::StoreBufferU32,
+           {f.Buffer({base, word, lane, Value(0x16204u)}), lane, Value(0u), Value(0u), Value(7u),
+            Value(true)},
+           f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x2a8u));
+    merge->terminator.kind = CFG::TerminatorKind::Return;
+    f.PlanAndTrack();
+    const auto &bases = f.program.info.user_assembled_bases;
+    Check(f.program.has_address_writes && !f.program.info.unlisted_address_writes &&
+              f.program.memory_info.back().kind == ResourceKind::IndirectBuffer &&
+              std::ranges::find(bases, std::array<uint32_t, 3> {4u, 5u, 1u}) != bases.end() &&
+              std::ranges::find(bases, std::array<uint32_t, 3> {6u, 7u, 1u}) != bases.end(),
+          "merged store descriptor was not written through its device address");
+  }
+  CheckFatal([&] { make(ValueOpcode::StoreBufferU32, 0u, true)->PlanAndTrack(); },
+             "not a valid runtime value", "assembled store descriptor accepted no format");
+  CheckFatal([&] { make(ValueOpcode::StoreBufferU32, 0x16204u, false)->PlanAndTrack(); },
+             "not a valid runtime value", "computed store descriptor accepted no stride");
+}
+
 // Ghost of Yotei (PPSA26344) CS 0x8457901d80b91921: a wave-uniform object key
 // selects one record of a 592-byte table that holds a store V# (+448) and an
 // object pointer (+0) whose T# and S# the shader samples. Both enumerate the
@@ -9294,6 +9385,7 @@ void TestFiniteBufferSelection() {
     auto invalid = make(variant);
     invalid->PlanAndTrack();
     Check(invalid->program.has_address_writes &&
+              invalid->program.info.unlisted_address_writes &&
               std::ranges::any_of(invalid->program.memory_info, [](const MemoryInfo &memory) {
                 return memory.kind == ResourceKind::IndirectBuffer;
               }),
@@ -9465,6 +9557,7 @@ void TestPackedScalarBufferSelection() {
     auto invalid = make(bad == 0u ? 28u : 24u, bad == 1u, bad == 2u ? 2u : 0u);
     invalid->PlanAndTrack();
     Check(invalid->program.has_address_writes &&
+              invalid->program.info.unlisted_address_writes &&
               std::ranges::any_of(invalid->program.memory_info, [](const MemoryInfo &memory) {
                 return memory.kind == ResourceKind::IndirectBuffer;
               }),
@@ -11578,6 +11671,7 @@ int main() {
     Run("malformed memory kinds", TestMalformedMemoryKindsRejected);
     Run("descriptor interning matches a linear search",
         TestDescriptorInterningMatchesLinearSearch);
+    Run("assembled store descriptor", TestAssembledStoreDescriptor);
     Run("warm materialization allocates nothing",
         TestWarmMaterializationAllocatesNothing);
   } catch (const std::exception &exception) {

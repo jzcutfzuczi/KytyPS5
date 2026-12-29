@@ -18,15 +18,19 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/inPlaceReadbacks.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/readbackHeat.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <array>
 #include <atomic>
+#include <unordered_map>
 #include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <semaphore>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -203,8 +207,10 @@ public:
 	// A command ordering point of work that reads memory through the page table. With lazy
 	// synchronization the guest's stores reach only the buffers shaders read that way, unless
 	// the work may also store through it (`address_writes`): then every buffer takes every
-	// store it has not taken, so that none of them lands over the work's stores later.
-	void               SynchronizeBda(const RangeSet& mapped, bool address_writes = false);
+	// store it has not taken, so that none of them lands over the work's stores later. Work whose
+	// stores stay in known memory names it (`stores`): only the buffers there take theirs.
+	void               SynchronizeBda(const RangeSet& mapped, bool address_writes = false,
+	                                  std::span<const GuestRange> stores = {});
 	// Lazy BDA synchronization: a synchronization uploads the guest's stores only into the
 	// buffers shaders read through the page table (BdaUse); the others take them when a binding
 	// obtains them, or after a reported access. Off: every buffer takes them at every ordering
@@ -254,6 +260,15 @@ public:
 	template <typename Download>
 	void KeepBufferWrittenBytes(Buffer& buffer, GuestRange written, GuestRange copied,
 	                            Download&& download);
+	// The bytes of `range`, written back from an image by commands recorded so far, are in
+	// `source` at `source_offset`. Buffers over the range take them too, except in `kept`: they
+	// would go on holding the bytes from before the image was rendered, and an image of another
+	// layout created there, or a later download of the buffer, would bring those back.
+	void TakeImageWriteBack(vk::Buffer source, uint64_t source_offset, GuestRange range,
+	                        GuestRange kept);
+	// Guest memory takes newer bytes for `range` than what the GPU wrote into buffers there,
+	// except in `kept`: those writes are no longer downloaded. The buffers keep their contents.
+	void SupersedeGpuWrites(GuestRange range, GuestRange kept);
 
 private:
 	// FillBuffer and FillMetadataMemory past their checks; `path` names the store of a CPU fill.
@@ -309,7 +324,28 @@ private:
 	void                        KeepAccessedBdaBuffers();
 	[[nodiscard]] OverlapResult ResolveOverlaps(uint64_t vaddr, uint64_t size);
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
-	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size, bool by_address);
+	// `access`: where the buffer goes; without it PlaceBuffer decides.
+	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size, bool by_address,
+	                                    std::optional<HostAccess> access = std::nullopt);
+	// Whether host-readable buffers are scarce and go to the ranges the guest reads back.
+	[[nodiscard]] bool       PlacesReadbackBuffers() const;
+	[[nodiscard]] HostAccess PlaceBuffer(uint64_t vaddr, uint64_t size) const;
+	// A guest readback from the buffer; `copied`: the GPU had to copy the bytes.
+	void NoteGuestReadback(const Buffer& buffer, uint64_t vaddr, bool copied);
+	// At the frame boundary: replaces buffers the guest reads back by host-readable ones, and
+	// host-readable ones it no longer reads back by ordinary ones.
+	void MoveReadbackBuffers();
+	// The largest readback of the buffer that is read in place.
+	[[nodiscard]] uint64_t InPlaceLimit(const Buffer& buffer) const;
+	static constexpr size_t   MaxReadbackMoves     = 32;  // At one frame boundary.
+	static constexpr uint64_t ReadbackHeatInterval = 128; // Garbage-collector ticks.
+	ReadbackHeat              m_readback_heat;
+	std::set<uint64_t>        m_readback_candidates; // Addresses read back by GPU copies.
+	uint64_t                  m_readback_moved_in  = 0;
+	uint64_t                  m_readback_moved_out = 0;
+	// Readbacks copied by the GPU since the last log line, by the size of their buffer: up to
+	// 1 MiB, 16 MiB, more; and those of host-readable buffers.
+	std::array<uint64_t, 4> m_readback_copies {};
 	void                   Register(BufferId id);
 	void Unregister(BufferId id);
 	template <bool insert>
@@ -351,7 +387,8 @@ private:
 	static constexpr uint64_t MaxInPlaceReadback = uint64_t {512} << 10u;
 	// The largest readback read in place (ProbeInPlaceReadbacks); 0 = none.
 	uint64_t                                            m_in_place_limit = MaxInPlaceReadback;
-	[[nodiscard]] std::vector<InPlaceReadbacks::Sample> MeasureReadbacks();
+	[[nodiscard]] std::vector<InPlaceReadbacks::Sample> MeasureReadbacks(
+	    std::span<const InPlaceReadbacks::Sample> known = {});
 	std::vector<uint8_t>      m_in_place_scratch;
 	// A GPU write of the buffer is being prepared; NoteCommandBoundary assigns it its tick.
 	void                  NoteOpenWrite(Buffer& buffer, BufferId id);
@@ -420,8 +457,9 @@ private:
 	std::atomic<uint64_t>           m_guest_copy_bytes {0};
 	std::atomic<uint64_t>           m_guest_copy_ns {0};
 	// Whether stores and resource walks read back only their tracker pages: as chosen, or, without
-	// a choice, while guest threads make the copies (the many small readbacks pay off only then).
-	[[nodiscard]] bool NarrowReadbacks() const;
+	// a choice, while guest threads make the copies (the many small readbacks pay off only then),
+	// and with a limit on host-readable buffers only for the buffers they can copy from.
+	[[nodiscard]] bool NarrowReadbacks(const Buffer& buffer) const;
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -455,7 +493,18 @@ private:
 		// it was recorded at; 0 when none was recorded.
 		uint64_t download_tick  = 0;
 		uint64_t download_epoch = 0;
+		// A page served asynchronously never faults, so nothing tells whether the guest still
+		// reads it. From this time on its next GPU write drops it: a page still in use faults
+		// once and comes back for longer (HotPageAge).
+		std::chrono::steady_clock::time_point expires;
 	};
+	// The last lifetime of a dropped page and when it ended.
+	struct HotPageAge {
+		std::chrono::steady_clock::duration   lifetime {};
+		std::chrono::steady_clock::time_point dropped;
+	};
+	std::unordered_map<uint64_t, HotPageAge> m_hot_ages;
+	std::vector<uint64_t>                    m_hot_expired;
 	void                        TouchHotPages(uint64_t vaddr, uint64_t size);
 	// Drops the coldest eighth of the hot set; pages touched at `keep` stay.
 	void                        EvictColdHotPages(uint64_t keep);
@@ -466,6 +515,10 @@ private:
 	void                        AwaitSubmittedDownloads(uint64_t vaddr, uint64_t size);
 	// The submission those downloads complete with; 0 when the range is not covered by them.
 	[[nodiscard]] uint64_t      SubmittedDownloadTick(uint64_t vaddr, uint64_t size);
+	void                        StartGuestDownloads(std::span<const GuestReadback> requests);
+	[[nodiscard]] static std::pair<uint64_t, uint64_t>
+	                   GuestDownloadRange(const GuestReadback& request);
+	[[nodiscard]] bool HandOffDownload(const GuestReadback& request);
 	std::vector<uint64_t>       m_keep_readable;
 	std::vector<uint64_t>       m_make_unreadable;
 	// SynchronizeBda's scratch: the taken ranges, the buffer parts to synchronize, their buffers,
@@ -476,7 +529,6 @@ private:
 	std::vector<BufferId>       m_bda_created;
 	std::vector<vk::BufferCopy> m_bda_copies;
 	std::vector<size_t>         m_bda_copy_owners;
-	std::vector<vk::Buffer>     m_bda_sources;
 	void                        NoteGpuWrite(uint64_t vaddr, uint64_t size);
 	void                        DrainPublished();
 	std::map<uint64_t, HotPage> m_hot_pages;

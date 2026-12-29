@@ -454,6 +454,9 @@ public:
 		m_info.sampled_pairs.clear();
 		m_info.address_bases.clear();
 		m_info.user_address_bases.clear();
+		m_info.assembled_bases.clear();
+		m_info.user_assembled_bases.clear();
+		m_info.unlisted_address_writes = false;
 		m_shader_writes = ClassifyWrites(program);
 	}
 
@@ -4730,6 +4733,91 @@ private:
 		m_memory_patches.push_back({index, resource, sampler, has_sampler});
 	}
 
+	// A raw V# the shader builds in place, as an acceleration-structure build does for its output:
+	// a literal format word, the stride or'ed into the high address word, and an address and record
+	// count from arithmetic. Branches may merge such words with others: the store checks the words
+	// that arrive, so one arm of each has to show the pattern.
+	static bool AssembledBufferDescriptor(const Inst& handle) {
+		if (handle.GetOpcode() != ValueOpcode::GetBufferResource || handle.NumArgs() != 4u) return false;
+		for (uint32_t word = 0; word < 4u; ++word)
+			if (handle.Arg(word).Resolve().GetType() != Type::U32) return false;
+		const auto literal = [](Value word, const auto& accepts) {
+			word = word.Resolve();
+			return word.IsImmediate() && word.GetType() == Type::U32 && accepts(word.U32());
+		};
+		const auto format = [&](Value word) {
+			return literal(word, [](uint32_t bits) { return ((bits >> 12u) & 0x7fu) != 0u; });
+		};
+		const auto high = [&](Value word) {
+			const auto* inst   = word.Resolve().TryInstruction();
+			const auto  stride = [](uint32_t bits) {
+				return (bits & 0xffffu) == 0u && ((bits >> 16u) & 0x3fffu) != 0u;
+			};
+			return inst != nullptr && inst->GetOpcode() == ValueOpcode::BitwiseOr32 &&
+			       (literal(inst->Arg(0), stride) || literal(inst->Arg(1), stride));
+		};
+		return std::ranges::any_of(PhiWeb(handle.Arg(3)), format) &&
+		       std::ranges::any_of(PhiWeb(handle.Arg(1)), high);
+	}
+
+	// The scalar inputs an address word is computed from.
+	static std::vector<const Inst*> AddressWordInputs(Value word) {
+		std::vector<const Inst*> inputs, visited;
+		std::vector<Value>       pending {word};
+		while (!pending.empty()) {
+			const auto* inst = pending.back().Resolve().TryInstruction();
+			pending.pop_back();
+			if (inst == nullptr || std::ranges::find(visited, inst) != visited.end()) continue;
+			visited.push_back(inst);
+			switch (inst->GetOpcode()) {
+				case ValueOpcode::ReadConst:
+				case ValueOpcode::GetUserData: inputs.push_back(inst); break;
+				case ValueOpcode::Phi:
+				case ValueOpcode::IAdd32:
+				case ValueOpcode::BitwiseOr32:
+					for (size_t arg = 0; arg < inst->NumArgs(); ++arg) pending.push_back(inst->Arg(arg));
+					break;
+				case ValueOpcode::SelectU32:
+					pending.push_back(inst->Arg(1));
+					pending.push_back(inst->Arg(2));
+					break;
+				case ValueOpcode::ReadFirstLane: pending.push_back(inst->Arg(0)); break;
+				default: break;
+			}
+		}
+		return inputs;
+	}
+
+	// An access to a page without a buffer is lost, and a build whose first stores are lost leaves
+	// links that later passes follow forever: the dispatch caches this memory first. Which inputs
+	// form an address is not known here; the dispatch passes over pairs that are not mapped.
+	// Returns whether it found any.
+	bool AddAssembledBases(const Inst& handle, bool stores) {
+		bool       found = false;
+		const auto highs = AddressWordInputs(handle.Arg(1));
+		for (const auto* low: AddressWordInputs(handle.Arg(0))) {
+			for (const auto* high: highs) {
+				if (low->GetOpcode() != high->GetOpcode()) continue;
+				const bool user = low->GetOpcode() == ValueOpcode::GetUserData;
+				if (!user && (!low->Arg(1).Resolve().IsImmediate() ||
+				              !high->Arg(1).Resolve().IsImmediate())) continue;
+				const auto slot = [&](const Inst* read) {
+					return user ? RegIndex(read->Arg(0).ScalarRegister()) - m_program.user_data_base
+					            : read->Arg(1).Resolve().U32();
+				};
+				const std::array base {slot(low), slot(high), stores ? 1u : 0u};
+				auto& bases = user ? m_info.user_assembled_bases : m_info.assembled_bases;
+				const auto known = std::ranges::find_if(bases, [&](const auto& other) {
+					return other[0] == base[0] && other[1] == base[1];
+				});
+				if (known == bases.end()) bases.push_back(base);
+				else (*known)[2] |= base[2];
+				found = true;
+			}
+		}
+		return found;
+	}
+
 	void Collect(Inst& inst) {
 		const auto op           = inst.GetOpcode();
 		const auto buffer       = BufferAccessOf(op);
@@ -4761,8 +4849,8 @@ private:
 				source = indirect->source;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
 			               memory.resource * 4u, handle, source)) {
-				// A store is admitted only through a V# loaded whole from a descriptor table; a
-				// descriptor computed by shader arithmetic or control flow stays rejected.
+				// A store is admitted through a V# loaded whole from a descriptor table, or one the
+				// shader assembles itself; any other computed descriptor stays rejected.
 				bool table_store = memory.SupportsIndirectBufferStore(op) && handle != nullptr &&
 				                   handle->NumArgs() == 4u;
 				for (uint32_t word = 0; table_store && word < 4u; ++word) {
@@ -4771,12 +4859,17 @@ private:
 					    read != nullptr && (read->GetOpcode() == ValueOpcode::LoadAddressU32 ||
 					                        read->GetOpcode() == ValueOpcode::ReadConstBuffer);
 				}
+				table_store |= memory.SupportsAssembledBufferStore(op) && handle != nullptr &&
+				               AssembledBufferDescriptor(*handle);
 				if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
 				                                                       : ResourceKind::Buffer) &&
 				    (memory.SupportsIndirectBufferLoad(op) || table_store)) {
 					// A store through a GPU-selected V# writes guest memory like an address store.
 					m_program.has_address_writes |= table_store;
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+					const bool listed = handle != nullptr && AssembledBufferDescriptor(*handle) &&
+					                    AddAssembledBases(*handle, table_store);
+					m_info.unlisted_address_writes |= table_store && !listed;
 					return;
 				}
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
@@ -4823,6 +4916,7 @@ private:
 			ValidateAddressHandle(inst.Arg(0), flags.pc);
 			if (address_info.access == AddressAccess::Write) {
 				m_program.has_address_writes = true;
+				m_info.unlisted_address_writes = true;
 			}
 			handle           = inst.Arg(0).Resolve().TryInstruction();
 			const auto* low  = AddressBaseRead(handle->Arg(0), active);

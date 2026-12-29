@@ -169,6 +169,8 @@ public:
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	// A write of [address, address + size) clears the metadata registered at address only when
 	// it covers a whole surface registered there: a smaller write is memory the guest reused.
+	// True: the write is that clear and nothing else, so a dispatch need not run. A larger write
+	// also fills other memory and must run.
 	[[nodiscard]] bool ClearMetaByWrite(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 	// Before a native depth pass writes the depth target `desc`: fills its guest HTile with
@@ -228,20 +230,23 @@ private:
 		uint64_t   tick;
 	};
 	// How an image lays out the memory it was written back to. The stored bytes are what that
-	// image held, so they start only an image created again with the same layout.
+	// image held, so they start only an image created again with the same layout. The number format
+	// is no part of it: a guest may write an image through one format and sample it through another
+	// of the same texel size (Saros writes its 16x16x16 fog noise as 32_UINT and reads 8_8_8_8).
 	struct WrittenBackLayout {
-		Prospero::BufferFormat guest_format = Prospero::BufferFormat::kInvalid;
-		Prospero::ImageType    type         = Prospero::ImageType::kColor2D;
-		vk::Extent3D           extent       = {1, 1, 1};
-		ImageSubresources      resources;
-		uint32_t               pitch     = 0;
-		Prospero::TileMode     tile_mode = Prospero::TileMode::kLinear;
+		uint32_t            bytes_per_block  = 0;
+		bool                block_compressed = false;
+		Prospero::ImageType type             = Prospero::ImageType::kColor2D;
+		vk::Extent3D        extent           = {1, 1, 1};
+		ImageSubresources   resources;
+		uint32_t            pitch     = 0;
+		Prospero::TileMode  tile_mode = Prospero::TileMode::kLinear;
 
 		bool operator==(const WrittenBackLayout&) const = default;
 
 		[[nodiscard]] static WrittenBackLayout Of(const ImageInfo& info) noexcept {
-			return {info.guest_format, info.type,  info.extent,
-			        info.resources,    info.pitch, info.tile_mode};
+			return {info.bytes_per_block, info.IsBlock(), info.type,     info.extent,
+			        info.resources,       info.pitch,     info.tile_mode};
 		}
 	};
 	// What the written-back image knew of its guest color metadata (Image::metadata_read_sequence
@@ -263,7 +268,6 @@ private:
 		WrittenBackLayout   layout;
 		WrittenBackMetadata metadata;
 	};
-	static constexpr size_t MaxWrittenBack = 256;
 
 	// PS5: guest addresses span 44 bits, so an entry keeps the whole image address.
 	struct BucketEntry {
@@ -477,7 +481,11 @@ private:
 	void NoteWrittenBack(const GuestRange& range, uint64_t tick, const WrittenBackLayout& layout,
 	                     const WrittenBackMetadata& metadata);
 	void ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok);
+	// Whether `info` is a block-compressed image, or the uncompressed image of the blocks of one.
+	[[nodiscard]] bool IsBlockPool(const ImageInfo& info) const;
 	[[nodiscard]] std::optional<uint64_t> TakeWrittenBack(Image& image);
+	// The record whose range holds all of `range`.
+	[[nodiscard]] std::map<uint64_t, WrittenBack>::iterator FindWrittenBack(const GuestRange& range);
 	// An image that has not read its color metadata yet takes the metadata state of the image
 	// written back from the memory it was created over (same layout).
 	void                        AdoptWrittenBackMetadata(Image& image);
@@ -540,7 +548,12 @@ private:
 	std::vector<WriteBack>                            m_write_backs;
 	// m_write_backs.size(), read without the mutex by every guest fault.
 	std::atomic<size_t>                               m_write_backs_pending {0};
-	std::vector<WrittenBack>                          m_written_back;
+	// By address. No two overlap, and none is dropped for their number: with device memory short
+	// Saros has 5,000 images written back or freed in 30 seconds, and one it wrote once and reads
+	// all along (its fog noise) then started from an old buffer again.
+	std::map<uint64_t, WrittenBack>                   m_written_back;
+	// Block-compressed images the cache saw, by address: the size of their blocks.
+	std::map<uint64_t, uint32_t>                      m_block_pools;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	ExpandedHtiles                                    m_expanded_htiles;
 	bool                                              m_skip_overwritten = false;

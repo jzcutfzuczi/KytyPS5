@@ -592,7 +592,7 @@ bool TileManager::ReserveScratch(uint64_t size) {
 		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
 		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc |
 		        vk::BufferUsageFlagBits::eTransferDst,
-		    size, false, MemoryReclaim::Rule::AnyOrNull);
+		    size, HostAccess::None, MemoryReclaim::Rule::AnyOrNull);
 		if (grown->Handle() == nullptr) {
 			return false;
 		}
@@ -942,15 +942,14 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 	        metadata.size / 4 > UINT32_MAX || stride * (slices - 1) >= metadata.size);
 	if (m_color_clear == nullptr) {
 		m_color_clear      = CreatePipeline(GPU_TILER_COLOR_CLEAR_SPV, nullptr);
-		m_clear_predicates = std::make_unique<Buffer>(
+		m_clear_draws = std::make_unique<Buffer>(
 		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
-		    vk::BufferUsageFlagBits::eStorageBuffer |
-		        vk::BufferUsageFlagBits::eConditionalRenderingEXT,
-		    uint64_t {max_slices} * ColorClearSlots * sizeof(uint32_t));
+		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndirectBuffer,
+		    uint64_t {max_slices} * sizeof(vk::DrawIndirectCommand));
 	}
 	const auto source = BindStorage(metadata, metadata.size);
 	const vk::DescriptorBufferInfo infos[] {source.info,
-	                                        {m_clear_predicates->Handle(), 0, VK_WHOLE_SIZE}};
+	                                        {m_clear_draws->Handle(), 0, VK_WHOLE_SIZE}};
 	std::array<vk::WriteDescriptorSet, 2> writes {};
 	for (uint32_t index = 0; index < writes.size(); index++) {
 		writes[index].dstBinding      = index;
@@ -958,7 +957,7 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 		writes[index].descriptorType  = vk::DescriptorType::eStorageBuffer;
 		writes[index].pBufferInfo     = &infos[index];
 	}
-	// Orders the metadata writers and the previous check's predicate reads before this check.
+	// Orders the metadata writers and the previous check's draws before this check.
 	vk::MemoryBarrier barrier {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
 	    .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite};
@@ -982,7 +981,7 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr,
 	                        0, nullptr);
-	return m_clear_predicates->Handle();
+	return m_clear_draws->Handle();
 }
 
 } // namespace Libs::Graphics

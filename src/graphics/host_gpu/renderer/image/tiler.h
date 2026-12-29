@@ -71,9 +71,9 @@ public:
 	void TransformColor(Result input, Result output, ColorTransform transform, bool to_host);
 	// Color-clear keys are multiples of 0x20, so key >> 5 selects one of these slots.
 	static constexpr uint32_t ColorClearSlots = 8;
-	// metadata spans `slices` equal runs `stride` bytes apart. Returns the buffer whose dword
-	// slice * ColorClearSlots + (key >> 5) is set when every byte of that run equals a key whose
-	// bit `keys` selects; a hit expands to 0xff when `expand` is set.
+	// metadata spans `slices` equal runs `stride` bytes apart. Returns a buffer of one indirect
+	// draw a slice for BlitHelper::ClearLayers: it draws when every byte of the slice's run equals
+	// a key whose bit `keys` selects, else it is empty. A hit expands to 0xff when `expand` is set.
 	[[nodiscard]] vk::Buffer CheckColorClear(Result metadata, uint64_t stride, uint32_t slices,
 	                                         uint32_t keys, bool expand);
 	// Decompresses DCC single-value blocks in place (see dccConstant.h).
@@ -167,7 +167,7 @@ private:
 	vk::Pipeline                            m_d32_to_d16      = nullptr;
 	vk::Pipeline                            m_color_transform = nullptr;
 	vk::Pipeline                            m_color_clear     = nullptr;
-	std::unique_ptr<Buffer>                 m_clear_predicates;
+	std::unique_ptr<Buffer>                 m_clear_draws;
 	vk::Pipeline                            m_dcc_constant    = nullptr;
 };
 

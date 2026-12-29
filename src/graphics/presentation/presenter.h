@@ -39,9 +39,18 @@ public:
 	void                         ClearLayer(int bus);
 	void                         Discard(Frame& frame);
 
+	// Frame generation keeps the interface sharp when it also gets the frame without it. A game
+	// that draws its scene into the flipped surface and blends a separately drawn interface into it
+	// with a dispatch has exactly that frame right before the dispatch. GPU thread only, under the
+	// renderer's mutex.
+	static void               NoteColorTarget(uint64_t address);
+	[[nodiscard]] static bool TakesScene(uint64_t address);
+	static void               CaptureScene(CommandBuffer& command);
+
 private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
+	static Impl*          g_presenter;
 };
 } // namespace Libs::Graphics
 

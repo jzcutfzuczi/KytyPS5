@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/queueSubmitter.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -23,8 +24,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <stop_token>
+#include <thread>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -39,10 +45,18 @@ struct Presenter::Frame {
 	bool          busy         = false;
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
+	// The generated frame to show before this one.
+	Frame*        generated    = nullptr;
+	// The flip without its interface, which the generation reads.
+	Frame*        scene        = nullptr;
+	// What its generation waits for or writes (Fsr::WaitInterpolation).
+	uint64_t      interpolation = 0;
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
-	void CopyFrom(CommandBuffer& command, Image& source);
+	vk::ImageView View(vk::Device device);
+	// Copies, or scales to a frame of another size.
+	void CopyFrom(CommandBuffer& command, Image& source, bool scale);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
 };
 
@@ -53,6 +67,7 @@ public:
 	~FramePool() {
 		m_scheduler.Wait(m_scheduler.CurrentTick() - 1);
 		for (auto& frame: m_frames) {
+			Fsr::WaitInterpolation(frame->interpolation);
 			m_window.graphic_ctx.device.destroyImageView(frame->view, nullptr);
 			if (frame->image.image != nullptr) {
 				m_window.graphic_ctx.DeleteImage(frame->image);
@@ -106,6 +121,7 @@ public:
 
 		const Common::GpuTiming::SyncScope sync_reason(Common::GpuTiming::SyncReason::Present);
 		m_scheduler.Wait(frame->present_tick);
+		Fsr::WaitInterpolation(std::exchange(frame->interpolation, 0));
 		return frame;
 	}
 
@@ -113,6 +129,14 @@ public:
 		Common::LockGuard lock(m_mutex);
 		if (!frame->busy) {
 			EXIT("prepared frame was released twice\n");
+		}
+		if (auto* generated = std::exchange(frame->generated, nullptr); generated != nullptr) {
+			generated->busy = false;
+			m_free.push_back(generated);
+		}
+		if (auto* scene = std::exchange(frame->scene, nullptr); scene != nullptr) {
+			scene->busy = false;
+			m_free.push_back(scene);
 		}
 		frame->busy = false;
 		m_free.push_back(frame);
@@ -166,12 +190,35 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
 	               vk::ImageUsageFlagBits::eSampled;
+	if (Config::FrameGenerationEnabled() &&
+	    static_cast<bool>(features & vk::FormatFeatureFlagBits::eStorageImage)) {
+		create.usage |= vk::ImageUsageFlagBits::eStorage;
+	}
+	const std::array families {graphics.queue_family, graphics.async_queue_family};
 	create.sharingMode = vk::SharingMode::eExclusive;
+	if (graphics.async_queue != nullptr) {
+		create.sharingMode           = vk::SharingMode::eConcurrent;
+		create.queueFamilyIndexCount = families.size();
+		create.pQueueFamilyIndices   = families.data();
+	}
 	create.samples     = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, dst, MemoryPriority::Class::Pinned)) {
 		EXIT("failed to allocate prepared presentation image, extent=%ux%u format=%d\n",
 		     extent.width, extent.height, static_cast<int>(format));
 	}
+}
+
+vk::ImageView Presenter::Frame::View(vk::Device device) {
+	if (view == nullptr) {
+		vk::ImageViewCreateInfo create {};
+		create.image            = image.image;
+		create.viewType         = vk::ImageViewType::e2D;
+		create.format           = image.format;
+		create.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		RequireVulkanSuccess(device.createImageView(&create, nullptr, &view),
+		                     "create presentation frame image view");
+	}
+	return view;
 }
 
 void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout,
@@ -208,13 +255,25 @@ void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout
 	image.state = {stage, access, layout};
 }
 
-void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
+void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source, bool scale) {
 	command_buffer.EndRendering();
 	auto command = command_buffer.Handle();
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
 	// A flipped surface is layer 0 of the cached image holding it, which can be an array.
+	if (scale) {
+		vk::ImageBlit region {};
+		region.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		region.dstSubresource = region.srcSubresource;
+		region.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(source.backing.extent.width),
+		                                      static_cast<int32_t>(source.backing.extent.height), 1};
+		region.dstOffsets[1]  = vk::Offset3D {static_cast<int32_t>(image.extent.width),
+		                                      static_cast<int32_t>(image.extent.height), 1};
+		command.blitImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
+		                  vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
+		return;
+	}
 	vk::ImageCopy copy {};
 	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
 	copy.dstSubresource = copy.srcSubresource;
@@ -297,6 +356,9 @@ struct Presenter::Impl {
 	      frames(owner, present_scheduler) {
 		swapchain.Create();
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
+		if (Config::FrameGenerationEnabled()) {
+			pace_thread = std::jthread([this](std::stop_token stop) { Pace(stop); });
+		}
 	}
 
 	void RecoverSwapchain(Swapchain::Status status) {
@@ -328,6 +390,12 @@ struct Presenter::Impl {
 		return image;
 	}
 	void Present();
+	// Records the generated frame between the last flip and `frame` (GPU thread).
+	void Generate(CommandBuffer& buffer, Frame& frame, uint64_t flipped);
+	// The size to interpolate a flip in.
+	[[nodiscard]] vk::Extent2D GeneratedExtent(vk::Extent2D flip, vk::Format format);
+	// Shows the generated frame of a new flip and the flip itself half a frame later.
+	void Pace(std::stop_token stop);
 
 	RenderContext&        renderer;
 	WindowContext&        window;
@@ -337,7 +405,38 @@ struct Presenter::Impl {
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
+	// The scene without the interface (Presenter::CaptureScene). GPU thread only.
+	struct Scene {
+		struct Surface {
+			uint64_t  address = 0;
+			ImageInfo info;
+		};
+		std::array<Surface, 4> surfaces {}; // The surfaces flipped last.
+		uint32_t               next     = 0;
+		uint64_t               drawn    = 0; // The one drawn into since the last flip.
+		uint64_t               captured = 0; // The one `frame` was copied from.
+		Frame*                 frame    = nullptr;
+		bool                   scale    = false;
+	} scene;
+	// Remembers the flipped surface and prepares the frame for the next scene.
+	void PrepareScene(const ImageInfo& info, vk::Extent2D extent, vk::Format format, bool scale);
+	// Under present_mutex: whether the generated frame of layers[0] is shown in its place.
+	bool show_generated = false;
+	// Under pace_mutex.
+	using Clock = std::chrono::steady_clock;
+	std::mutex                  pace_mutex;
+	std::condition_variable_any pace_cond;
+	bool                        pace_pending = false;
+	uint64_t                    pace_flip    = 0; // Counts flips.
+	uint64_t                    pace_ticket  = 0;
+	Clock::duration             pace_step {}; // From the generated frame to the flip.
+	Clock::time_point           last_flip {};       // Under present_mutex, like the next one.
+	Clock::duration             flip_interval = std::chrono::milliseconds(33);
+	std::jthread                pace_thread; // Last: it ends before the rest.
 };
+
+// The presenter that captures scenes, with frame generation only.
+Presenter::Impl* Presenter::g_presenter = nullptr;
 
 vk::SurfaceFormatKHR Swapchain::SelectFormat() {
 	const auto& formats    = m_window.surface_capabilities.formats;
@@ -715,16 +814,7 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 		device.destroyShaderModule(vertex, nullptr);
 	}
 	auto& frame = *layer.frame;
-	if (frame.view == nullptr) {
-		vk::ImageViewCreateInfo view {};
-		view.image            = frame.image.image;
-		view.viewType         = vk::ImageViewType::e2D;
-		view.format           = frame.image.format;
-		view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-		RequireVulkanSuccess(device.createImageView(&view, nullptr, &frame.view),
-		                     "create video-out overlay image view");
-	}
-	const vk::DescriptorImageInfo image {m_overlay_sampler, frame.view,
+	const vk::DescriptorImageInfo image {m_overlay_sampler, frame.View(device),
 	                                     vk::ImageLayout::eShaderReadOnlyOptimal};
 	vk::WriteDescriptorSet        write {};
 	write.dstBinding      = 0;
@@ -943,9 +1033,15 @@ Swapchain::Status Swapchain::Present() {
 	return Status::Success;
 }
 
-Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(window)) {}
+Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(window)) {
+	if (Config::FrameGenerationEnabled()) {
+		g_presenter = m_impl.get();
+	}
+}
 
-Presenter::~Presenter() = default;
+Presenter::~Presenter() {
+	g_presenter = nullptr;
+}
 
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
                                           uint64_t video_out_format, bool headset) {
@@ -957,7 +1053,14 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		case vk::Format::eB8G8R8A8Srgb: frame_format = vk::Format::eB8G8R8A8Unorm; break;
 		default: break;
 	}
-	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
+	// Frame generation runs at the size the window shows, which it costs by: presentation would
+	// scale a larger flip down with the same filter. A copy keeps the bytes of sRGB images, a blit
+	// would convert them.
+	const auto target = !headset && Fsr::InterpolationEnabled()
+	                        ? m_impl->GeneratedExtent({info.extent.width, info.extent.height},
+	                                                  info.pixel_format)
+	                        : vk::Extent2D {info.extent.width, info.extent.height};
+	auto*      frame  = m_impl->frames.Acquire(target, frame_format);
 	frame->source_flags = VideoOutSourceFlags(video_out_format);
 	frame->blank        = false;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
@@ -965,9 +1068,22 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
 	}
+	const bool scale =
+	    (target.width != info.extent.width || target.height != info.extent.height) &&
+	    image.backing.format == frame_format;
 	frame->Configure(m_impl->window.graphic_ctx,
-	                 {image.backing.extent.width, image.backing.extent.height}, frame_format);
-	frame->CopyFrom(buffer, image);
+	                 scale ? target
+	                       : vk::Extent2D {image.backing.extent.width, image.backing.extent.height},
+	                 frame_format);
+	frame->CopyFrom(buffer, image, scale);
+	if (!headset && Fsr::InterpolationEnabled()) {
+		m_impl->Generate(buffer, *frame, info.data.address);
+	}
+	if (!headset && Fsr::InterpolationEnabled()) {
+		m_impl->PrepareScene(info,
+		                     {frame->image.extent.width, frame->image.extent.height},
+		                     frame_format, scale);
+	}
 	if (headset) {
 		// The frame holds the raw display-encoded pixels the headset needs.
 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,
@@ -1037,8 +1153,177 @@ void Presenter::Present(std::span<const Layer> layers) {
 			m_impl->frames.Release(previous.frame);
 		}
 		previous = layer;
+		if (layer.bus == 0) {
+			m_impl->show_generated = layer.frame != nullptr && layer.frame->generated != nullptr;
+		}
+	}
+	if (m_impl->pace_thread.joinable()) {
+		// Flips come at vblanks, so their distance is averaged.
+		// The pacing thread shows the generated frame once it is complete.
+		const auto now      = Impl::Clock::now();
+		const auto interval = std::clamp<Impl::Clock::duration>(
+		    now - m_impl->last_flip, std::chrono::milliseconds(4), std::chrono::milliseconds(60));
+		m_impl->last_flip      = now;
+		m_impl->flip_interval += (interval - m_impl->flip_interval) / 8;
+		std::lock_guard pace_lock(m_impl->pace_mutex);
+		m_impl->pace_pending = m_impl->show_generated;
+		m_impl->pace_flip++;
+		m_impl->pace_step   = m_impl->flip_interval / 2;
+		m_impl->pace_ticket = m_impl->show_generated
+		                          ? m_impl->layers[0].frame->interpolation
+		                          : 0;
+		m_impl->pace_cond.notify_one();
+		if (m_impl->show_generated) {
+			return;
+		}
 	}
 	m_impl->Present();
+}
+
+vk::Extent2D Presenter::Impl::GeneratedExtent(vk::Extent2D flip, vk::Format format) {
+	vk::Extent2D shown;
+	{
+		Common::LockGuard lock(window.mutex);
+		shown = {window.graphic_ctx.screen_width, window.graphic_ctx.screen_height};
+	}
+	const bool blit =
+	    static_cast<bool>(window.graphic_ctx.GetFormatProperties(format).optimalTilingFeatures &
+	                      vk::FormatFeatureFlagBits::eBlitDst);
+	const bool srgb = format == vk::Format::eR8G8B8A8Srgb || format == vk::Format::eB8G8R8A8Srgb;
+	if (!blit || srgb || shown.width == 0 || shown.height == 0 || Config::StretchEnabled()) {
+		return flip;
+	}
+	const auto fit = FitAspect({flip.width, flip.height, 1}, shown).extent;
+	return fit.width < flip.width && fit.height < flip.height ? fit : flip;
+}
+
+void Presenter::Impl::Generate(CommandBuffer& buffer, Frame& frame, uint64_t flipped) {
+	const auto extent = vk::Extent2D {frame.image.extent.width, frame.image.extent.height};
+	const auto format = frame.image.format;
+	const bool storage =
+	    static_cast<bool>(window.graphic_ctx.GetFormatProperties(format).optimalTilingFeatures &
+	                      vk::FormatFeatureFlagBits::eStorageImage);
+	// Linear sources (flag 8) have no transfer function frame generation knows.
+	if (!storage || (frame.source_flags & 8u) != 0 ||
+	    !Fsr::TakesInterpolation(static_cast<VkFormat>(format), extent.width, extent.height)) {
+		return;
+	}
+	auto* generated         = frames.Acquire(extent, format);
+	generated->source_flags = frame.source_flags;
+	generated->blank        = false;
+	generated->Configure(window.graphic_ctx, extent, format);
+	const auto command = buffer.PipelineHandle("frame generation");
+	auto*      without = scene.captured != 0 && scene.captured == flipped ? scene.frame : nullptr;
+	if (without != nullptr && (without->image.extent.width != extent.width ||
+	                           without->image.extent.height != extent.height ||
+	                           without->image.format != format)) {
+		without = nullptr;
+	}
+	if (without != nullptr) {
+		without->Transit(command, vk::ImageLayout::eGeneral,
+		                 vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+	}
+	frame.Transit(command, vk::ImageLayout::eGeneral,
+	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+	generated->Transit(command, vk::ImageLayout::eGeneral,
+	                   vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
+	auto&      master = renderer.GetCommandScheduler().GetMasterSemaphore();
+	const auto ticket =
+	    Fsr::Interpolate(command, {.source      = static_cast<VkImage>(frame.image.image),
+	                               .scene       = without != nullptr
+	                                                  ? static_cast<VkImage>(without->image.image)
+	                                                  : VK_NULL_HANDLE,
+	                               .output      = static_cast<VkImage>(generated->image.image),
+	                               .source_view = static_cast<VkImageView>(
+	                                   frame.View(window.graphic_ctx.device)),
+	                               .output_view = static_cast<VkImageView>(
+	                                   generated->View(window.graphic_ctx.device)),
+	                               .format      = static_cast<VkFormat>(format),
+	                               .width       = extent.width,
+	                               .height      = extent.height,
+	                               .pq          = (frame.source_flags & 4u) != 0,
+	                               .ready       = static_cast<VkSemaphore>(master.Handle()),
+	                               .ready_value = master.CurrentTick()});
+	frame.interpolation      = ticket;
+	generated->interpolation = ticket;
+	frame.generated          = generated;
+	if (without != nullptr) {
+		without->interpolation = ticket;
+		frame.scene            = std::exchange(scene.frame, nullptr);
+	}
+}
+
+void Presenter::Impl::PrepareScene(const ImageInfo& info, vk::Extent2D extent, vk::Format format,
+                                   bool scale) {
+	const auto address = info.data.address;
+	auto       surface = std::ranges::find(scene.surfaces, address, &Scene::Surface::address);
+	if (surface == scene.surfaces.end()) {
+		surface = scene.surfaces.begin() + (scene.next++ % scene.surfaces.size());
+	}
+	*surface       = {address, info};
+	scene.drawn    = 0;
+	scene.captured = 0;
+	scene.scale    = scale;
+	if (scene.frame == nullptr) {
+		scene.frame = frames.Acquire(extent, format);
+	}
+	scene.frame->Configure(window.graphic_ctx, extent, format);
+}
+
+void Presenter::NoteColorTarget(uint64_t address) {
+	if (g_presenter != nullptr && address != 0 &&
+	    std::ranges::find(g_presenter->scene.surfaces, address, &Impl::Scene::Surface::address) !=
+	        g_presenter->scene.surfaces.end()) {
+		g_presenter->scene.drawn = address;
+	}
+}
+
+bool Presenter::TakesScene(uint64_t address) {
+	return g_presenter != nullptr && address != 0 && g_presenter->scene.frame != nullptr &&
+	       g_presenter->scene.captured == 0 && g_presenter->scene.drawn == address;
+}
+
+void Presenter::CaptureScene(CommandBuffer& command) {
+	auto&      scene   = g_presenter->scene;
+	const auto surface =
+	    std::ranges::find(scene.surfaces, scene.drawn, &Impl::Scene::Surface::address);
+	scene.frame->CopyFrom(command, g_presenter->ResolveSurface(surface->info), scene.scale);
+	scene.captured = scene.drawn;
+}
+
+void Presenter::Impl::Pace(std::stop_token stop) {
+	std::unique_lock lock(pace_mutex);
+	while (pace_cond.wait(lock, stop, [this] { return pace_pending; })) {
+		const auto flip   = pace_flip;
+		const auto ticket = pace_ticket;
+		const auto step   = pace_step;
+		pace_pending      = false;
+		// Shows the flip's generated frame or the flip itself, unless a newer flip came.
+		const auto show = [&](bool generated) {
+			lock.unlock();
+			{
+				Common::LockGuard present_lock(present_mutex);
+				const bool        current = [&] {
+					std::lock_guard pace_lock(pace_mutex);
+					return pace_flip == flip;
+				}();
+				if (current && layers[0].frame != nullptr) {
+					show_generated = generated;
+					Present();
+				}
+			}
+			lock.lock();
+		};
+		lock.unlock();
+		Fsr::WaitInterpolation(ticket);
+		lock.lock();
+		const auto due = Clock::now() + step;
+		show(true);
+		if (!pace_cond.wait_until(lock, stop, due, [&] { return pace_flip != flip; }) &&
+		    !stop.stop_requested()) {
+			show(false);
+		}
+	}
 }
 
 void Presenter::ClearLayer(int bus) {
@@ -1068,6 +1353,10 @@ void Presenter::Impl::Present() {
 	if (hdr_changed || swapchain.NeedsResize()) {
 		RecoverSwapchain(Swapchain::Status::Recreate);
 	}
+	if (main_frame != nullptr) {
+		// The compute queue uses the frame and its generated one until then.
+		Fsr::WaitInterpolation(main_frame->interpolation);
+	}
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
 		if (swapchain.ImageCount() == 0) {
 			return;
@@ -1089,12 +1378,18 @@ void Presenter::Impl::Present() {
 			        PerformanceOverlayEnabled()) &&
 			       swapchain.PrepareSystemOverlay();
 		}();
-		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
-		                                draw_system_overlay);
+		auto* shown = layers[0].frame;
+		if (show_generated && shown != nullptr && shown->generated != nullptr) {
+			shown = shown->generated;
+		}
+		swapchain.RecordPresentCommands(command, shown, layers[1], draw_system_overlay);
 		const auto tick = swapchain.Submit(present_scheduler);
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
 				layer.frame->present_tick = tick;
+				if (layer.frame->generated != nullptr) {
+					layer.frame->generated->present_tick = tick;
+				}
 			}
 		}
 		status = swapchain.Present();

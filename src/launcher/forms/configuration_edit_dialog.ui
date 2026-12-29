@@ -397,8 +397,30 @@
               </item>
               <item row="2" column="1">
                <widget class="MandatoryLineEdit" name="lineEdit_fsr_folder">
-                <property name="toolTip"><string>Folder with amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (AMD FidelityFX SDK 2.4 or later)</string></property>
+                <property name="toolTip"><string>Folder with amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (AMD FidelityFX SDK 2.4 or later). This build brings it as fsr-4.1.2.</string></property>
                 <property name="clearButtonEnabled"><bool>true</bool></property>
+               </widget>
+              </item>
+              <item row="3" column="1">
+               <widget class="QCheckBox" name="checkBox_frame_generation">
+                <property name="toolTip"><string>Show an extra generated frame between two real ones. Looks smoother, but does not make the controls faster. Fast glowing projectiles can get blocky edges; untick it for the cleanest picture. Uses a vblank frequency of at least 240.</string></property>
+                <property name="text"><string>Frame generation</string></property>
+               </widget>
+              </item>
+              <item row="4" column="0">
+               <widget class="QLabel" name="label_render_quality">
+                <property name="text"><string>Render quality (Saros):</string></property>
+               </widget>
+              </item>
+              <item row="4" column="1">
+               <widget class="QComboBox" name="comboBox_render_quality">
+                <property name="toolTip"><string>How large the game renders in PS5 Pro mode, whatever the window size. Original: the game's own size, sharpest and slowest. Balanced: about 1924x1084, tested most. Performance: smaller and faster, less sharp. Only for Saros (PPSA07631).</string></property>
+               </widget>
+              </item>
+              <item row="5" column="1">
+               <widget class="QCheckBox" name="checkBox_sharp_shadows">
+                <property name="toolTip"><string>Finer shadows of lamps and other local lights. Only for Saros (PPSA07631) in PS5 Pro mode.</string></property>
+                <property name="text"><string>Sharper local shadows (Saros)</string></property>
                </widget>
               </item>
              </layout>
@@ -833,6 +855,13 @@
        <property name="minimumSize"><size><width>80</width><height>25</height></size></property>
        <property name="text"><string>Reset</string></property>
        <property name="toolTip"><string>Restore default settings</string></property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="recommended_button">
+       <property name="minimumSize"><size><width>120</width><height>25</height></size></property>
+       <property name="text"><string>Saros settings</string></property>
+       <property name="toolTip"><string>Fill in the settings this build was tuned with, for your monitor and graphics card. Keeps user, sound, controller and folders.</string></property>
       </widget>
      </item>
      <item>

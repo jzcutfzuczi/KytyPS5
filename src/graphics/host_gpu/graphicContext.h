@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/commandLog.h"
 #include "graphics/host_gpu/deviceAddressDirectory.h"
+#include "graphics/host_gpu/mappedBufferBudget.h"
 #include "graphics/host_gpu/memoryBudget.h"
 #include "graphics/host_gpu/memoryPriority.h"
 #include "graphics/host_gpu/memoryReclaim.h"
@@ -42,6 +43,10 @@ struct GraphicContext {
 	bool                               pageable_memory_enabled               = false;
 	// --memory-reclaim: whether an allocation that finds no room frees idle images first.
 	MemoryReclaim::Mode                memory_reclaim = MemoryReclaim::Mode::Off;
+	// Host-readable game buffers, kept inside a small mappable heap (no resizable BAR).
+	MappedBufferBudget                 mapped_buffers;
+	// Game buffers put in host memory because the guest reads them back (HostAccess::Memory).
+	MappedBufferBudget                 readback_buffers;
 	bool                               calibrated_timestamps_enabled         = false;
 	bool                               compute_subgroup_size_control_enabled = false;
 	// --emulate-wave64: wave64 compute shaders run 32 lanes wide on a native wave64 device.
@@ -100,6 +105,9 @@ struct GraphicContext {
 	vk::DescriptorSetLayout            image_heap_layout                     = nullptr;
 	Common::Mutex                      queue_mutex;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
+	// A compute queue beside `queue`, for frame generation alone (Fsr): null without it.
+	vk::Queue                          async_queue        = nullptr;
+	uint32_t                           async_queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
 	// Submits the command schedulers' buffers on a thread of its own; null: they submit
 	// directly. Not owned.
@@ -172,6 +180,7 @@ struct GraphicContext {
 
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyAllocator();
+	void               SetMappedBufferLimits();
 	void               LogMemoryBudget() const;
 	// After result = ErrorDeviceLost: writes the device fault record and the reports of the
 	// registered lost-work reporters (the commands of the submissions the GPU did not finish) to

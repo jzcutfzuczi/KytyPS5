@@ -1,6 +1,7 @@
 // Reading launcher settings: keys a section does not hold take their defaults.
 #include "configuration.h"
 #include "gameContent.h"
+#include "gameTuning.h"
 #include "settingsLocation.h"
 
 #include <QCryptographicHash>
@@ -332,4 +333,65 @@ TEST(LauncherGameFolders, ASubfolderOfAGameIsNotAGame) {
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+TEST_F(LauncherConfigurationTests, EngineIniFollowsTheSettingsAndKeepsForeignFiles) {
+  const QDir dir(m_dir.path());
+  const auto path = dir.filePath(
+      QStringLiteral("_DownloadData/PPSA07631/guest/saved/ps5/engine.ini"));
+  const auto text = [&path] {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray("-");
+  };
+  Configuration info;
+  info.title_id = QStringLiteral("PPSA07631");
+  info.pro_enabled = true;
+  EXPECT_TRUE(GameTuning::SyncEngineIni(info, dir.path()));
+  EXPECT_FALSE(QFile::exists(path));
+
+  info.render_quality = Configuration::RenderQuality::Balanced;
+  EXPECT_TRUE(GameTuning::SyncEngineIni(info, dir.path()));
+  EXPECT_TRUE(text().contains("GameViewport=66.67"));
+  EXPECT_FALSE(text().contains("Shadow"));
+
+  info.render_quality = Configuration::RenderQuality::Performance;
+  info.sharp_shadows = true;
+  EXPECT_TRUE(GameTuning::SyncEngineIni(info, dir.path()));
+  EXPECT_TRUE(text().contains("GameViewport=50\n"));
+  EXPECT_TRUE(text().contains("ResolutionLodBiasLocal=-1"));
+
+  // Another game never touches it; without Pro mode it goes away.
+  Configuration other = Configuration();
+  other.title_id = QStringLiteral("PPSA00001");
+  EXPECT_TRUE(GameTuning::SyncEngineIni(other, dir.path()));
+  EXPECT_TRUE(QFile::exists(path));
+  info.pro_enabled = false;
+  EXPECT_TRUE(GameTuning::SyncEngineIni(info, dir.path()));
+  EXPECT_FALSE(QFile::exists(path));
+
+  info.pro_enabled = true;
+  {
+    QFile own(path);
+    ASSERT_TRUE(own.open(QIODevice::WriteOnly));
+    own.write("[SystemSettings]\nmine=1\n");
+  }
+  EXPECT_FALSE(GameTuning::SyncEngineIni(info, dir.path()));
+  EXPECT_EQ(text(), QByteArray("[SystemSettings]\nmine=1\n"));
+}
+
+TEST_F(LauncherConfigurationTests, RecommendedSettingsSurviveSaving) {
+  ASSERT_TRUE(QDir(m_dir.path()).mkpath(QStringLiteral("fsr-4.1.2")));
+  Configuration info;
+  info.user_name = QStringLiteral("Someone");
+  GameTuning::Recommend(info, m_dir.path());
+  EXPECT_EQ(info.user_name, QStringLiteral("Someone"));
+  EXPECT_FALSE(info.pro_enabled); // The FSR libraries are missing.
+  QFile dll(m_dir.filePath(QStringLiteral("fsr-4.1.2/amd_fidelityfx_loader_vk.dll")));
+  ASSERT_TRUE(dll.open(QIODevice::WriteOnly));
+  dll.close();
+  GameTuning::Recommend(info, m_dir.path());
+  EXPECT_EQ(info.pro_enabled, info.frame_generation);
+  info.frame_generation = true;
+  const auto saved = info.GameSettings();
+  EXPECT_EQ(ReadSection(saved), saved);
 }

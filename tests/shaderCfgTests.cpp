@@ -2468,6 +2468,22 @@ void TestOrderedPsDoneEndsProgram() {
   Check(decoded.instructions.size() == 1u &&
             decoded.instructions.front().opcode == Decoder::Opcode::S_ENDPGM,
         "s_endpgm_ordered_ps_done did not end the program");
+
+  // PPSA07631 PS5 Pro CS 0xcd8382d535f99063: a branch leads past the first s_endpgm and past the
+  // block only a disabled debug branch enters.
+  const std::array<uint32_t, 8> past_end = {
+      EncodeSopp(0x19, 2),   // s_cbranch_cdbgsys_or_user +2 (never taken)
+      EncodeSopp(0x04, 2),   // s_cbranch_scc0 +2
+      EncodeSopp(0x01, 0),   // s_endpgm
+      EncodeSopp(0x02, 0xfffdu), // s_branch -3 (debug only)
+      EncodeSopp(0x00, 0),   // s_nop
+      EncodeSopp(0x02, 0xfffcu), // s_branch -4, the last instruction
+      0u, 0u};               // padding
+  Decoder::Program past_end_program;
+  Decoder::DecodeProgram(past_end, past_end_program);
+  Check(past_end_program.instructions.size() == past_end.size() - 2u &&
+            past_end_program.instructions[1].branch_target == 16u,
+        "a branch past the debug-only block did not extend the program");
 }
 
 void TestNewShaderRecompilerVop3LaneReadDestinationEncoding() {

@@ -241,6 +241,9 @@ public:
 	// that are all written, then kicks the helpers; the dispatch names its command before it
 	// asks for its program.
 	[[nodiscard]] bool LookaheadEnabled() const;
+	// Whether a draw or dispatch of the shader last enumerated an image heap with so many
+	// candidates that the GPU should get the recorded work before it is prepared.
+	[[nodiscard]] bool EnumeratesLargeHeap(uint64_t shader_address) const;
 	void               BeginLookaheadRun(const void* stream);
 	void PlanLookaheadDispatch(const void* stream, const void* command,
 	                           const HW::ComputeShaderInfo& regs, uint32_t groups_x,
@@ -500,6 +503,8 @@ private:
 	// Ends the open coverage run once every build has finished (no rebuild running): the cache
 	// holds the recorded entries.
 	void UpdateCoverageRun();
+	// Recorded compute programs plus graphics pipelines.
+	[[nodiscard]] size_t RecordedEntries() const;
 	void FinishCoverageRun();
 	// Counts the windows of guest flips that tell whether the game renders steadily.
 	void TrackGameRendering(std::chrono::steady_clock::time_point now);

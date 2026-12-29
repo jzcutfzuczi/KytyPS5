@@ -1142,6 +1142,11 @@ struct PipelineCache::ProgramCache {
 		    .image_heap                 = image_heap,
 		    .read_cache                 = &read_cache_view,
 		    .mapped_range_size          = Libs::LibKernel::Memory::MappedRangeSize,
+		    .backing_current =
+		        [](uint64_t address, uint64_t size) {
+			        return !Libs::LibKernel::Memory::HasGpuDirtyBytes(address, size);
+		        },
+		    .read_backing = Libs::LibKernel::Memory::TryReadBacking,
 		};
 		ShaderRecompiler::CompileOptions options {.wave_size = input_info.wave_size};
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
@@ -1173,6 +1178,9 @@ struct PipelineCache::ProgramCache {
 		BuildStageStaticKey(input_info, lookup_key.static_state);
 		auto entry = programs.find(lookup_key);
 		if (entry == programs.end() && preparation != nullptr) {
+			Common::DebugCounters::ScopedTimer timer(
+			    Common::DebugCounters::Counter::ProgramsAdopted,
+			    Common::DebugCounters::Counter::ProgramAdoptNs);
 			entry = AdoptPrepared(stage, params, input_info);
 		}
 		const auto bind = [&](const Permutation& permutation) {
@@ -1211,6 +1219,8 @@ struct PipelineCache::ProgramCache {
 				if (!materialized) return SkipUnavailableDraw(stage, params.hash, input_info);
 				permutation = cached.call_source ? cached.FindPermutation<true>(push_data)
 				                                 : cached.FindPermutation<false>(push_data);
+				if (cached.resources.heap_map_words.size() > LargeHeapCandidates)
+					large_heap_programs.insert(params.Base());
 			}
 			if (permutation != nullptr) return bind(*permutation);
 		}
@@ -1549,6 +1559,10 @@ struct PipelineCache::ProgramCache {
 	};
 	std::unique_ptr<ResourceLookahead>            lookahead;
 	std::unordered_map<uint64_t, LookaheadTarget> lookahead_targets;
+	// Shader addresses whose programs enumerate an image heap with many candidates: preparing
+	// their draw takes this thread about a millisecond.
+	static constexpr size_t      LargeHeapCandidates = 1024;
+	std::unordered_set<uint64_t> large_heap_programs;
 	const void*                                   lookahead_stream      = nullptr;
 	const void*                                   lookahead_command     = nullptr;
 	uint32_t                                      next_lookahead_helper = 0;
@@ -2933,16 +2947,14 @@ void PipelineCache::StartBootPrecompile(uint32_t thread_count, uint32_t steady_t
 	if (m_manifest == nullptr || m_driver_cache == nullptr) {
 		return;
 	}
-	const auto recorded =
-	    m_manifest->Records().size() +
-	    (m_pipeline_manifest != nullptr ? m_pipeline_manifest->Pipelines().size() : 0);
+	const auto recorded = RecordedEntries();
 	const auto decision = DriverCacheCoverage::Decide(
 	    {.enabled      = Config::BootPrecompileEnabled() && thread_count != 0,
 	     .other_run    = m_precompile_only || m_rebuild.Running() || m_coverage_run_open,
 	     .recorded     = recorded,
 	     .cache_loaded = m_cache_loaded,
 	     .covered      = m_loaded_coverage,
-	     .build        = m_build_key});
+	     .build        = DriverCacheCoverage::Key(m_build_key, recorded)});
 	if (decision == DriverCacheCoverage::Decision::Covered) {
 		m_covered_build.store(m_build_key);
 		return;
@@ -2954,8 +2966,13 @@ void PipelineCache::StartBootPrecompile(uint32_t thread_count, uint32_t steady_t
 	                 "build ({}); building them in the background",
 	                 decision == DriverCacheCoverage::Decision::StartEmptyCache
 	                     ? "no cache data was loaded"
-	                     : "they were built by another emulator build");
+	                     : "it was written by another emulator build or before the last of them");
 	StartPrecompile(thread_count, steady_thread_count, false);
+}
+
+size_t PipelineCache::RecordedEntries() const {
+	return m_manifest->Records().size() +
+	       (m_pipeline_manifest != nullptr ? m_pipeline_manifest->Pipelines().size() : 0);
 }
 
 void PipelineCache::UpdateCoverageRun() {
@@ -3351,7 +3368,9 @@ bool PipelineCache::Save() {
 bool PipelineCache::WriteDriverCache() {
 	// Taken first: every pipeline it names is in the data below, and so are the recorded
 	// entries of a covering build.
-	const auto covered = m_covered_build.load();
+	const auto covered = m_covered_build.load() != 0
+	                         ? DriverCacheCoverage::Key(m_covered_build.load(), RecordedEntries())
+	                         : 0;
 	std::vector<uint64_t> listed;
 	{
 		std::lock_guard lock(m_list_mutex);
@@ -3714,6 +3733,11 @@ PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo&                reg
 	EXIT_NOT_IMPLEMENTED(input_info.stage.program != nullptr && input_info.async_compute &&
 	                     input_info.stage.program->info.reads_queue_id);
 	return program;
+}
+
+bool PipelineCache::EnumeratesLargeHeap(uint64_t shader_address) const {
+	const auto& programs = m_program_cache->large_heap_programs;
+	return !programs.empty() && programs.contains(shader_address);
 }
 
 bool PipelineCache::LookaheadEnabled() const {

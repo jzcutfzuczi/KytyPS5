@@ -25,6 +25,9 @@ enum class Counter {
 	ShaderCompileNs,
 	PipelinesCreated,
 	PipelineCreateNs,
+	ProgramsAdopted, // First uses served by a translation prepared ahead (--prepare-threads).
+	ProgramAdoptNs,
+	PipelineWaitNs, // Waiting for a pipeline's background build at its first use.
 	DrawsSkippedPending, // Left out while their pipelines were built (--skip-pending-draws).
 	// Caches.
 	TextureUploadBytes,

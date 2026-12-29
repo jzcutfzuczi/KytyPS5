@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fmt/format.h>
@@ -20,6 +21,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <unordered_set>
@@ -84,6 +86,8 @@ struct MaterializationScratch {
 		uint64_t                                          other_class = 0;
 		// The resource's uses (sampling, depth compare, ...) the candidates were normalized for.
 		ImageResource                                     image;
+		// `candidates` belong to `table`, the heap's last contents.
+		bool                                              valid = false;
 		std::vector<uint32_t>                             table;
 		std::vector<std::pair<uint64_t, DescriptorValue>> candidates;
 		// UpdateHeapCandidates' next candidate list.
@@ -92,12 +96,94 @@ struct MaterializationScratch {
 	std::vector<HeapCandidates> heaps;
 	// UpdateHeapCandidates: the changed DWORDs, then the DWORD starts that read them.
 	std::vector<uint64_t> heap_starts;
+	// The part of a heap being compared with its last contents.
+	std::vector<uint32_t> heap_block;
+	// The changed DWORDs of each part, compared on several threads.
+	std::vector<std::vector<uint64_t>> heap_part_changes;
 };
 
 namespace {
 
+// Runs the parts of one job on the calling thread and a few helpers. The caller takes parts
+// itself from the start, so a helper that wakes late only finds fewer of them.
+class PartRunner {
+public:
+	static PartRunner& Instance() {
+		// Never destroyed: the helpers wait in it until the process ends.
+		static auto* runner = new PartRunner;
+		return *runner;
+	}
+
+	// Calls run(part) once for every part below count, on any of the threads, and returns when all
+	// calls have.
+	template <typename Run>
+	void ForEach(size_t count, Run&& run) {
+		const std::scoped_lock one_job(m_callers);
+		Job job {[](void* context, size_t part) {
+			         (*static_cast<std::remove_reference_t<Run>*>(context))(part);
+		         },
+		         &run, count};
+		{
+			const std::scoped_lock lock(m_mutex);
+			m_job = &job;
+			++m_number;
+		}
+		m_wake.notify_all();
+		Take(job);
+		std::unique_lock lock(m_mutex);
+		m_job = nullptr;
+		m_idle.wait(lock, [&] { return m_active == 0u; });
+	}
+
+private:
+	struct Job {
+		void (*run)(void*, size_t) = nullptr;
+		void*               context = nullptr;
+		size_t              count   = 0;
+		std::atomic<size_t> next {0};
+	};
+
+	PartRunner() {
+		constexpr uint32_t Helpers = 3;
+		for (uint32_t i = 0; i < Helpers; ++i) std::thread([this] { Help(); }).detach();
+	}
+
+	static void Take(Job& job) {
+		for (size_t part = 0; (part = job.next.fetch_add(1, std::memory_order_relaxed)) < job.count;)
+			job.run(job.context, part);
+	}
+
+	void Help() {
+		uint64_t         done = 0;
+		std::unique_lock lock(m_mutex);
+		for (;;) {
+			m_wake.wait(lock, [&] { return m_job != nullptr && m_number != done; });
+			done      = m_number;
+			auto& job = *m_job;
+			++m_active;
+			lock.unlock();
+			Take(job);
+			lock.lock();
+			if (--m_active == 0u) m_idle.notify_one();
+		}
+	}
+
+	std::mutex              m_callers;
+	std::mutex              m_mutex;
+	std::condition_variable m_wake;
+	std::condition_variable m_idle;
+	Job*                    m_job    = nullptr;
+	uint64_t                m_number = 0;
+	uint32_t                m_active = 0;
+};
+
+// A change of more DWORDs than this normalizes every start of the heap again.
+size_t HeapUpdateLimit(const MaterializationScratch::HeapCandidates& heap) {
+	return heap.count / 16u + 64u;
+}
+
 // Brings an image heap's candidates (MaterializationScratch::HeapCandidates of a table with the
-// same geometry) up to `table`: only the DWORD starts whose candidate reads a changed DWORD are
+// same geometry) up to its table, whose changed DWORDs `starts` lists in ascending order: only the DWORD starts whose candidate reads a changed DWORD are
 // normalized again. A Saros heap of 1.6M DWORDs changes ~200 of them per frame, and normalizing
 // every start took ~2 ms per walk. `offset_of(start)` is a start's byte offset, increasing with
 // the start; `candidate_at(offset)` the normalized candidate there, or nothing when it does not
@@ -106,26 +192,11 @@ namespace {
 // the caller rebuilds it).
 template <typename OffsetOf, typename CandidateAt, typename OtherClass>
 bool UpdateHeapCandidates(MaterializationScratch::HeapCandidates& heap,
-                          std::span<const uint32_t> table, OffsetOf&& offset_of,
-                          CandidateAt&& candidate_at, const DescriptorValue& null_candidate,
-                          OtherClass&& other_class, std::vector<uint64_t>& starts) {
-	constexpr size_t Block = 256;
-	const size_t     words = table.size();
-	const size_t     limit = heap.count / 16u + 64u;
-	starts.clear();
-	// The changed DWORDs, ascending.
-	for (size_t block = 0; block < words; block += Block) {
-		const size_t length = std::min(Block, words - block);
-		if (std::memcmp(heap.table.data() + block, table.data() + block,
-		                length * sizeof(uint32_t)) == 0) {
-			continue;
-		}
-		for (size_t word = block; word < block + length; ++word) {
-			if (heap.table[word] != table[word]) starts.push_back(word);
-		}
-		if (starts.size() > limit) return false;
-	}
+                          OffsetOf&& offset_of, CandidateAt&& candidate_at,
+                          const DescriptorValue& null_candidate, OtherClass&& other_class,
+                          std::vector<uint64_t>& starts) {
 	if (starts.empty()) return true;
+	if (starts.size() > HeapUpdateLimit(heap)) return false;
 	const size_t changed = starts.size();
 	// The first start at or past a byte offset.
 	const auto first_start = [&](uint64_t offset) {
@@ -178,9 +249,6 @@ bool UpdateHeapCandidates(MaterializationScratch::HeapCandidates& heap,
 	heap.candidates.swap(next);
 	heap.other_class = other;
 	heap.float_2d    = other == 0u;
-	for (size_t i = 0; i < changed; ++i) {
-		heap.table[starts[i]] = table[starts[i]];
-	}
 	return true;
 }
 
@@ -1007,8 +1075,10 @@ bool MaterializeIndirectDescriptor(
 	// group's class (class_spares: spare, donor). Growing a group within its power of two leaves
 	// the specialization unchanged; a new class still changes it. The keys in the map
 	// (entry_stride words apart from map_first) are renumbered.
+	// `used_words`, when not empty, lists the only entries that may not be 0.
 	const auto group_image_candidates = [&](size_t map_first, size_t map_entries,
-	                                        size_t entry_stride) {
+	                                        size_t                    entry_stride,
+	                                        std::span<const uint32_t> used_words = {}) {
 		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 			const auto& image = program.info.images[resource_index];
 			const auto  count = descriptors.size() - children_begin;
@@ -1097,9 +1167,14 @@ bool MaterializeIndirectDescriptor(
 			descriptors.insert(descriptors.end(), grouped.begin(), grouped.end());
 			specializations.insert(specializations.end(), grouped_specializations.begin(),
 			                       grouped_specializations.end());
-			for (size_t entry = 0; entry < map_entries; ++entry) {
+			const auto renumber_entry = [&](size_t entry) {
 				auto& ordinal = snapshot.flattened_srt[map_first + entry * entry_stride];
 				if (ordinal != 0u) ordinal = renumber[ordinal];
+			};
+			if (used_words.empty()) {
+				for (size_t entry = 0; entry < map_entries; ++entry) renumber_entry(entry);
+			} else {
+				for (const auto entry: used_words) renumber_entry(entry);
 			}
 		}
 		return true;
@@ -1439,11 +1514,103 @@ bool MaterializeIndirectDescriptor(
 			}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
-			auto& heap_words = program.material_keys;
+			// The heap is read in parts that stay in the processor's cache and compared with its last
+			// contents, which take the changed DWORDs: a Saros heap has 6.4 MB, and a copy of all of
+			// it per walk went through memory twice.
+			MaterializationScratch::HeapCandidates* heap_cache = nullptr;
+			std::span<const uint32_t>               heap_words;
+			auto&                                   heap_changes =
+			    program.materialization_scratch->heap_starts;
 			if (image_heap) {
-				heap_words.resize(table_size / 4u);
-				if (!ReadScalarTable(table_base, table_size, 0u, runtime, heap_words))
-					return read_failed("image heap read", 0u, 0u, table_base, 0u, heap_words.size() * sizeof(uint32_t));
+				auto& heaps = program.materialization_scratch->heaps;
+				auto  found = std::ranges::find(heaps, resource_index,
+				                                &MaterializationScratch::HeapCandidates::resource);
+				if (found == heaps.end()) {
+					found = heaps.insert(heaps.end(), {.resource = resource_index});
+				}
+				heap_cache         = &*found;
+				const size_t words = table_size / 4u;
+				if (heap_cache->table.size() != words) {
+					heap_cache->valid = false;
+					heap_cache->table.resize(words);
+				}
+				constexpr size_t Part = 16384, Block = 256;
+				auto&            part  = program.materialization_scratch->heap_block;
+				const auto       limit = HeapUpdateLimit(*heap_cache);
+				const auto       reads = snapshot.specialization_reads.size();
+				part.resize(Part);
+				heap_changes.clear();
+				// Takes the DWORDs of a part now, listing the changed ones up to one past the limit.
+				const auto update_part = [&](size_t begin, std::span<const uint32_t> now,
+				                             std::vector<uint64_t>& changes) {
+					auto* last = heap_cache->table.data() + begin;
+					if (!heap_cache->valid) {
+						std::ranges::copy(now, last);
+						return;
+					}
+					for (size_t block = 0; block < now.size(); block += Block) {
+						const auto length = std::min(Block, now.size() - block);
+						if (std::memcmp(last + block, now.data() + block, length * sizeof(uint32_t)) == 0)
+							continue;
+						for (size_t word = block; word < block + length; ++word) {
+							if (last[word] == now[word]) continue;
+							last[word] = now[word];
+							if (changes.size() <= limit) changes.push_back(begin + word);
+						}
+					}
+				};
+				const auto heap_read_failed = [&] {
+					heap_cache->valid = false;
+					return read_failed("image heap read", 0u, 0u, table_base, 0u, words * sizeof(uint32_t));
+				};
+				// The first part goes through the walk's reader, which may record the read; the
+				// others of a large table (Saros: 6.4 MB, 0.6 ms on one thread while the GPU waited
+				// for the draw) are shared with helper threads when their backing is current.
+				constexpr size_t SharedParts  = 16;
+				const size_t     parts        = words / Part + (words % Part != 0u ? 1u : 0u);
+				const auto       heap_address = table_base & AddressMask & ~uint64_t {3};
+				const bool       shared =
+				    parts >= SharedParts && runtime.read_backing != nullptr &&
+				    runtime.backing_current != nullptr &&
+				    runtime.backing_current(heap_address, words * sizeof(uint32_t));
+				for (size_t begin = 0; begin < words || begin == 0; begin += Part) {
+					const auto now = std::span(part).first(std::min(Part, words - begin));
+					if (!ReadScalarTable(table_base, table_size, begin * sizeof(uint32_t), runtime, now))
+						return heap_read_failed();
+					update_part(begin, now, heap_changes);
+					if (shared) break;
+				}
+				if (shared) {
+					auto& part_changes = program.materialization_scratch->heap_part_changes;
+					part_changes.resize(std::max(part_changes.size(), parts));
+					std::atomic<bool> read_all {true};
+					PartRunner::Instance().ForEach(parts - 1u, [&](size_t index) {
+						thread_local std::vector<uint32_t> block;
+						block.resize(Part);
+						const size_t begin = (index + 1u) * Part;
+						const auto   now   = std::span(block).first(std::min(Part, words - begin));
+						auto&        list  = part_changes[index + 1u];
+						list.clear();
+						if (runtime.read_backing(heap_address + begin * sizeof(uint32_t), now.data(),
+						                         now.size_bytes())) {
+							update_part(begin, now, list);
+						} else {
+							read_all.store(false, std::memory_order_relaxed);
+						}
+					});
+					if (!read_all) return heap_read_failed();
+					for (size_t index = 1; index < parts && heap_changes.size() <= limit; ++index)
+						heap_changes.insert(heap_changes.end(), part_changes[index].begin(),
+						                    part_changes[index].end());
+				}
+				// One recorded read, as of the whole table.
+				if (snapshot.specialization_reads.size() > reads) {
+					auto whole = snapshot.specialization_reads[reads];
+					whole.second = words * sizeof(uint32_t);
+					snapshot.specialization_reads.resize(reads);
+					snapshot.specialization_reads.push_back(whole);
+				}
+				heap_words = heap_cache->table;
 			}
 			// The T# an image heap holds at a table offset (zero past its end).
 			const auto heap_candidate = [&](uint64_t table_offset) {
@@ -1459,13 +1626,7 @@ bool MaterializeIndirectDescriptor(
 			// normalize, which the enumeration below reports.
 			const MaterializationScratch::HeapCandidates* heap = nullptr;
 			if (image_heap) {
-				auto& heaps = program.materialization_scratch->heaps;
-				auto  found = std::ranges::find(heaps, resource_index,
-				                                &MaterializationScratch::HeapCandidates::resource);
-				if (found == heaps.end()) {
-					found = heaps.insert(heaps.end(), {.resource = resource_index});
-				}
-				auto&                         cached = *found;
+				auto&                         cached = *heap_cache;
 				const auto&                   image  = program.info.images[resource_index];
 				const std::array<uint32_t, 3> float_2d {
 				    static_cast<uint32_t>(Prospero::TextureNumericClass::Float),
@@ -1483,16 +1644,15 @@ bool MaterializeIndirectDescriptor(
 					if (!normalize(candidate)) return std::optional<DescriptorValue> {};
 					return std::optional<DescriptorValue> {candidate};
 				};
-				if (!cached.table.empty() && cached.first == first && cached.step == step &&
+				if (cached.valid && cached.first == first && cached.step == step &&
 				    cached.count == count && cached.dwords == read_dwords &&
-				    cached.affine == affine && cached.table.size() == heap_words.size() &&
+				    cached.affine == affine &&
 				    cached.image == image && (!affine || step != 0u) &&
-				    UpdateHeapCandidates(cached, heap_words, offset_of, candidate_at,
-				                         null_candidate, other_class,
-				                         program.materialization_scratch->heap_starts)) {
+				    UpdateHeapCandidates(cached, offset_of, candidate_at, null_candidate,
+				                         other_class, heap_changes)) {
 					heap = &cached;
 				} else {
-					cached.table.clear();
+					cached.valid = false;
 					cached.candidates.clear();
 					bool     normalized  = true;
 					uint64_t other_count = 0;
@@ -1513,7 +1673,7 @@ bool MaterializeIndirectDescriptor(
 						cached.image       = image;
 						cached.other_class = other_count;
 						cached.float_2d    = other_count == 0u;
-						cached.table.assign(heap_words.begin(), heap_words.end());
+						cached.valid       = true;
 						heap = &cached;
 					} else {
 						cached.candidates.clear();
@@ -1583,6 +1743,14 @@ bool MaterializeIndirectDescriptor(
 			const bool unbounded_probes = !indirect.table_maximum && indirect.key_count.IsEmpty();
 			const auto mapping_offset = snapshot.flattened_srt.size();
 			snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
+			if (heap != nullptr) {
+				snapshot.heap_map_words.clear();
+				snapshot.heap_map_root = resource_index;
+				if (!heap->candidates.empty()) {
+					snapshot.flattened_srt.reserve(mapping_offset + 1u +
+					                               std::bit_ceil(heap->candidates.back().first / 4u + 1u));
+				}
+			}
 			// A DWORD start whose candidate normalizes to null interns as the null root (ordinal
 			// 0) and maps nothing, so only the heap's usable candidates are visited.
 			for (const auto& [table_offset, candidate]:
@@ -1593,6 +1761,7 @@ bool MaterializeIndirectDescriptor(
 				const auto mapping_word = table_offset / 4u;
 				snapshot.flattened_srt.resize(mapping_offset + 2u + mapping_word, 0u);
 				snapshot.flattened_srt[mapping_offset + 1u + mapping_word] = ordinal;
+				snapshot.heap_map_words.push_back(static_cast<uint32_t>(mapping_word));
 			}
 			for (uint32_t word = 0; word < (heap != nullptr ? 0u : count); ++word) {
 				const auto table_offset = affine ? first + word * step : uint64_t {word} * 4u;
@@ -1652,7 +1821,11 @@ bool MaterializeIndirectDescriptor(
 					if (!group_buffer_candidates(mapping_offset + 1u, entries, 1u))
 						pad_candidates();
 				}
-				if (!group_image_candidates(mapping_offset + 1u, entries, 1u)) return false;
+				if (!group_image_candidates(mapping_offset + 1u, entries, 1u,
+				                            heap != nullptr
+				                                ? std::span<const uint32_t>(snapshot.heap_map_words)
+				                                : std::span<const uint32_t> {}))
+					return false;
 				auto& root = specializations[resource_index];
 				root.indirect_root = resource_index;
 				publish_mapping(root, mapping_offset);
@@ -2498,6 +2671,24 @@ bool VisitOrdinals(std::vector<uint32_t>& flat, const Root& root, Visit&& visit)
 	return true;
 }
 
+// VisitOrdinals of an image root; of an image heap's map only the words that may not be 0 (an
+// ordinal of 0 stays the root's in every layout, so they stay a superset).
+template <typename Visit>
+bool VisitImageOrdinals(ResourceSnapshot& snapshot, const SpecImage& image, uint32_t root,
+                        Visit&& visit) {
+	auto& flat = snapshot.flattened_srt;
+	if (snapshot.heap_map_root != root || image.indirect_search_iterations != 0u)
+		return VisitOrdinals(flat, image, visit);
+	const auto offset = KeyMapOffset(flat, image);
+	if (offset >= flat.size() || flat.size() - offset - 1u < flat[offset]) return false;
+	const size_t count = flat[offset];
+	for (const auto word: snapshot.heap_map_words) {
+		if (word >= count) return false;
+		visit(flat[offset + 1u + word]);
+	}
+	return true;
+}
+
 // Moves the draw's image candidates into the slots of `compiled` (see AdaptToSpecialization);
 // with `apply` false, only answers whether they fit.
 bool AdaptImages(const ResourcePlan& program, const std::vector<SpecImage>& compiled,
@@ -2543,7 +2734,7 @@ bool AdaptImages(const ResourcePlan& program, const std::vector<SpecImage>& comp
 		if (children[root].empty()) continue;
 		referenced.assign(children[root].size() + 1u, 0u);
 		bool valid_ordinals = true;
-		if (!VisitOrdinals(snapshot.flattened_srt, current[root],
+		if (!VisitImageOrdinals(snapshot, current[root], root,
 		                   [&](uint32_t ordinal) {
 			                   if (ordinal < referenced.size()) {
 				                   referenced[ordinal] = 1u;
@@ -2558,6 +2749,10 @@ bool AdaptImages(const ResourcePlan& program, const std::vector<SpecImage>& comp
 		used.assign(slots[root].size(), 0u);
 		// A typed candidate needs a slot of its own layout; a null one reads the null descriptor
 		// through any slot, so it takes what the typed ones left.
+		// Slots only become used, so a search never needs to start before the last slot found for
+		// an equal layout, nor before the first free slot.
+		uint32_t         first_free = 0, from = 0;
+		const SpecImage* layout     = nullptr;
 		for (const bool typed: {true, false}) {
 			for (uint32_t ordinal = 1; ordinal < referenced.size(); ++ordinal) {
 				if (!referenced[ordinal]) continue;
@@ -2566,13 +2761,16 @@ bool AdaptImages(const ResourcePlan& program, const std::vector<SpecImage>& comp
 				if (value == nullptr) return false;
 				if (NullImageDescriptor(*value) == typed) continue;
 				uint32_t found = UINT32_MAX;
-				for (uint32_t slot = 0; slot < slots[root].size() && found == UINT32_MAX; ++slot) {
+				if (layout == nullptr || *layout != current[child]) {
+					layout = &current[child];
+					from   = 0;
+				}
+				for (uint32_t slot = from; slot < slots[root].size() && found == UINT32_MAX; ++slot) {
 					if (!used[slot] && compiled[slots[root][slot]] == current[child]) found = slot;
 				}
-				for (uint32_t slot = 0; !typed && slot < slots[root].size() && found == UINT32_MAX;
-				     ++slot) {
-					if (!used[slot]) found = slot;
-				}
+				from = found != UINT32_MAX ? found + 1u : static_cast<uint32_t>(slots[root].size());
+				while (first_free < used.size() && used[first_free]) ++first_free;
+				if (!typed && found == UINT32_MAX && first_free < used.size()) found = first_free;
 				if (found == UINT32_MAX) return false;
 				used[found]  = 1u;
 				map[ordinal] = found + 1u;
@@ -2598,8 +2796,8 @@ bool AdaptImages(const ResourcePlan& program, const std::vector<SpecImage>& comp
 	}
 	for (uint32_t root = 0; root < direct; ++root) {
 		if (children[root].empty()) continue;
-		VisitOrdinals(snapshot.flattened_srt, current[root],
-		              [&](uint32_t& ordinal) { ordinal = renumber[root][ordinal]; });
+		VisitImageOrdinals(snapshot, current[root], root,
+		                   [&](uint32_t& ordinal) { ordinal = renumber[root][ordinal]; });
 	}
 	snapshot.images = std::move(images);
 	return true;
@@ -2724,10 +2922,10 @@ bool AdaptToSpecialization(const ResourcePlan& program, const ResourceSpecializa
 	const bool images   = compiled.images != current.images;
 	if ((samplers &&
 	     !AdaptSamplers(program, compiled.samplers, snapshot, current.samplers, false)) ||
-	    (images && !AdaptImages(program, compiled.images, snapshot, current.images, false)))
+	    // (Nothing changes when they do not fit.)
+	    (images && !AdaptImages(program, compiled.images, snapshot, current.images, true)))
 		return false;
 	if (samplers) AdaptSamplers(program, compiled.samplers, snapshot, current.samplers, true);
-	if (images) AdaptImages(program, compiled.images, snapshot, current.images, true);
 	for (uint32_t i = 0; i < current.buffers.size(); ++i) {
 		current.buffers[i].indirect_search_iterations =
 		    compiled.buffers[i].indirect_search_iterations;
@@ -3075,6 +3273,8 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	snapshot.unavailable  = false;
 	snapshot.nulled_roots = 0u;
+	snapshot.heap_map_words.clear();
+	snapshot.heap_map_root = UINT32_MAX;
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
@@ -3487,6 +3687,7 @@ static void ReleaseUnusedCapacity(ResourceSnapshot& snapshot) {
 	release(snapshot.samplers);
 	release(snapshot.bindless_uses);
 	release(snapshot.flattened_srt);
+	release(snapshot.heap_map_words);
 	release(snapshot.user_data);
 	release(snapshot.specialization_reads);
 }

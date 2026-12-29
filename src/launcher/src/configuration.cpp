@@ -101,6 +101,9 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(pssr_upscaler);
 	KYTY_CFG_SET(dlss_folder);
 	KYTY_CFG_SET(fsr_folder);
+	KYTY_CFG_SET(frame_generation);
+	KYTY_CFG_SET(render_quality);
+	KYTY_CFG_SET(sharp_shadows);
 	KYTY_CFG_SET(amd_cpu_enabled);
 	KYTY_CFG_SET(guest_tsc_enabled);
 	KYTY_CFG_SET(elf);
@@ -223,6 +226,12 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(pssr_upscaler);
 	KYTY_CFG_GET(dlss_folder);
 	KYTY_CFG_GET(fsr_folder);
+	KYTY_CFG_GET(frame_generation);
+	KYTY_CFG_GET(render_quality);
+	if (EnumToText(render_quality).isEmpty()) {
+		render_quality = RenderQuality::Original;
+	}
+	KYTY_CFG_GET(sharp_shadows);
 	pro_enabled     = s.value("pro_enabled", false).toBool();
 	amd_cpu_enabled = s.value("amd_cpu_enabled", false).toBool();
 	elf = s.value("elf", elf).toString();

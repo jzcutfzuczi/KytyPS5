@@ -1,5 +1,7 @@
 #include "configurationEditDialog.h"
 
+#include "gameTuning.h"
+
 #include "common/emulatorConfig.h"
 #include "configuration.h"
 #include "mandatoryLineEdit.h"
@@ -136,6 +138,8 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 	connect(m_ui->ok_button, &QPushButton::clicked, this, &ConfigurationEditDialog::save);
 	connect(m_ui->cancel_button, &QPushButton::clicked, this, &QDialog::reject);
 	connect(m_ui->clear_button, &QPushButton::clicked, this, &ConfigurationEditDialog::clear);
+	connect(m_ui->recommended_button, &QPushButton::clicked, this,
+	        &ConfigurationEditDialog::recommend);
 	connect(m_ui->button_controller_color, &QPushButton::clicked, this, [this]() {
 		const auto current = m_ui->button_controller_color->property("controllerColor").toString();
 		const auto initial =
@@ -171,6 +175,9 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 		m_ui->pssrLayout->setRowVisible(0, pro);
 		m_ui->pssrLayout->setRowVisible(1, pro && upscaler == Configuration::PssrUpscaler::DLSS);
 		m_ui->pssrLayout->setRowVisible(2, pro && upscaler == Configuration::PssrUpscaler::FSR);
+		m_ui->pssrLayout->setRowVisible(3, pro && upscaler == Configuration::PssrUpscaler::FSR);
+		m_ui->pssrLayout->setRowVisible(4, pro);
+		m_ui->pssrLayout->setRowVisible(5, pro);
 	};
 	connect(m_ui->checkBox_pro, &QCheckBox::toggled, this, show_pssr);
 	connect(m_ui->comboBox_pssr_upscaler, &QComboBox::currentTextChanged, this, show_pssr);
@@ -344,6 +351,9 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	ListInit(m_ui->comboBox_pssr_upscaler, info.pssr_upscaler);
 	m_ui->lineEdit_dlss_folder->setText(info.dlss_folder);
 	m_ui->lineEdit_fsr_folder->setText(info.fsr_folder);
+	m_ui->checkBox_frame_generation->setChecked(info.frame_generation);
+	ListInit(m_ui->comboBox_render_quality, info.render_quality);
+	m_ui->checkBox_sharp_shadows->setChecked(info.sharp_shadows);
 	m_ui->checkBox_amd_cpu->setChecked(info.amd_cpu_enabled);
 	m_ui->checkBox_guest_tsc->setChecked(info.guest_tsc_enabled);
 #if !defined(_WIN32)
@@ -614,6 +624,10 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	    TextToEnum<Configuration::PssrUpscaler>(ui.comboBox_pssr_upscaler->currentText());
 	info.dlss_folder               = ui.lineEdit_dlss_folder->text();
 	info.fsr_folder                = ui.lineEdit_fsr_folder->text();
+	info.frame_generation          = ui.checkBox_frame_generation->isChecked();
+	info.render_quality =
+	    TextToEnum<Configuration::RenderQuality>(ui.comboBox_render_quality->currentText());
+	info.sharp_shadows             = ui.checkBox_sharp_shadows->isChecked();
 	info.amd_cpu_enabled           = ui.checkBox_amd_cpu->isChecked();
 	info.guest_tsc_enabled         = ui.checkBox_guest_tsc->isChecked();
 	info.shader_log_direction = TextToEnum<Configuration::LogDirection>(
@@ -692,6 +706,16 @@ void ConfigurationEditDialog::clear() {
 		m_game_dirs_list->clear();
 		update_game_directory_buttons();
 	}
+}
+
+void ConfigurationEditDialog::recommend() {
+	// The values the dialog shows, with the tuned ones on top.
+	Configuration info;
+	info.CopyEmulatorSettingsFrom(m_info);
+	info.controller = m_info.controller;
+	UpdateInfo(info, *m_ui, m_global_settings);
+	GameTuning::Recommend(info, QCoreApplication::applicationDirPath());
+	Init(info);
 }
 
 void ConfigurationEditDialog::add_game_directory() {

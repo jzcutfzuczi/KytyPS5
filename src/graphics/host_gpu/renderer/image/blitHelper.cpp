@@ -1,6 +1,10 @@
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 
 #include "common/assert.h"
+#include "gpu_blit_shaders/gpu_blit_clear_layers_float_spv.h"
+#include "gpu_blit_shaders/gpu_blit_clear_layers_sint_spv.h"
+#include "gpu_blit_shaders/gpu_blit_clear_layers_spv.h"
+#include "gpu_blit_shaders/gpu_blit_clear_layers_uint_spv.h"
 #include "gpu_blit_shaders/gpu_blit_color_to_ms_depth_spv.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -10,6 +14,8 @@
 
 #include <algorithm>
 #include <array>
+#include <string_view>
+#include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
 
@@ -36,35 +42,43 @@ BlitHelper::BlitHelper(GraphicContext& graphics, CommandScheduler& scheduler)
 	    m_graphics.device.createPipelineLayout(&layout_info, nullptr, &m_pipeline_layout),
 	    "create BlitHelper pipeline layout");
 
+	const vk::PushConstantRange colors {vk::ShaderStageFlagBits::eVertex, 0, sizeof(ClearColors)};
+	vk::PipelineLayoutCreateInfo clear_info {};
+	clear_info.pushConstantRangeCount = 1;
+	clear_info.pPushConstantRanges    = &colors;
+	RequireVulkanSuccess(
+	    m_graphics.device.createPipelineLayout(&clear_info, nullptr, &m_clear_layout),
+	    "create layer clear pipeline layout");
+
 	m_vertex_shader   = CompileSPV(GPU_BLIT_FS_TRIANGLE_SPV, m_graphics.device);
 	m_fragment_shader = CompileSPV(GPU_BLIT_COLOR_TO_MS_DEPTH_SPV, m_graphics.device);
 }
 
 BlitHelper::~BlitHelper() {
-	for (const auto& pipeline: m_pipelines) {
-		m_graphics.device.destroyPipeline(pipeline.handle, nullptr);
+	for (const auto* pipelines: {&m_pipelines, &m_clear_pipelines}) {
+		for (const auto& pipeline: *pipelines) {
+			m_graphics.device.destroyPipeline(pipeline.handle, nullptr);
+		}
 	}
+	m_graphics.device.destroyPipelineLayout(m_clear_layout, nullptr);
 	m_graphics.device.destroyShaderModule(m_fragment_shader, nullptr);
 	m_graphics.device.destroyShaderModule(m_vertex_shader, nullptr);
 	m_graphics.device.destroyPipelineLayout(m_pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_descriptor_layout, nullptr);
 }
 
-vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
-	const auto cached = std::ranges::find(m_pipelines, key, &Pipeline::key);
-	if (cached != m_pipelines.end()) {
-		return cached->handle;
-	}
-
+vk::Pipeline BlitHelper::CreatePipeline(PipelineKey key, vk::ShaderModule vertex,
+                                        vk::ShaderModule fragment, vk::PipelineLayout layout,
+                                        bool depth_target) const {
 	const auto samples = vulkan_sample_count(key.samples);
 	EXIT_IF(samples == vk::SampleCountFlagBits {} || key.format == vk::Format::eUndefined);
 
 	std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
 	stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
-	stages[0].module = m_vertex_shader;
+	stages[0].module = vertex;
 	stages[0].pName  = "main";
 	stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
-	stages[1].module = m_fragment_shader;
+	stages[1].module = fragment;
 	stages[1].pName  = "main";
 
 	vk::PipelineVertexInputStateCreateInfo vertex_input {};
@@ -78,17 +92,27 @@ vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
 	vk::PipelineMultisampleStateCreateInfo multisample {};
 	multisample.rasterizationSamples = samples;
 	vk::PipelineDepthStencilStateCreateInfo depth {};
-	depth.depthTestEnable  = VK_TRUE;
-	depth.depthWriteEnable = VK_TRUE;
+	depth.depthTestEnable  = depth_target;
+	depth.depthWriteEnable = depth_target;
 	depth.depthCompareOp   = vk::CompareOp::eAlways;
+	vk::PipelineColorBlendAttachmentState attachment {};
+	attachment.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+	                            vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
 	vk::PipelineColorBlendStateCreateInfo color_blend {};
+	color_blend.attachmentCount = depth_target ? 0 : 1;
+	color_blend.pAttachments    = &attachment;
 	const std::array dynamic_states {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
 	vk::PipelineDynamicStateCreateInfo dynamic {};
 	dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
 	dynamic.pDynamicStates    = dynamic_states.data();
 
 	vk::PipelineRenderingCreateInfo rendering {};
-	rendering.depthAttachmentFormat = key.format;
+	if (depth_target) {
+		rendering.depthAttachmentFormat = key.format;
+	} else {
+		rendering.colorAttachmentCount    = 1;
+		rendering.pColorAttachmentFormats = &key.format;
+	}
 
 	vk::GraphicsPipelineCreateInfo create {};
 	create.pNext               = &rendering;
@@ -102,14 +126,63 @@ vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
 	create.pDepthStencilState  = &depth;
 	create.pColorBlendState    = &color_blend;
 	create.pDynamicState       = &dynamic;
-	create.layout              = m_pipeline_layout;
+	create.layout              = layout;
 
 	vk::Pipeline pipeline = nullptr;
 	RequireVulkanSuccess(
 	    m_graphics.device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &pipeline),
-	    "create color-to-MS-depth pipeline");
+	    "create BlitHelper pipeline");
+	return pipeline;
+}
+
+vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
+	const auto cached = std::ranges::find(m_pipelines, key, &Pipeline::key);
+	if (cached != m_pipelines.end()) {
+		return cached->handle;
+	}
+	const auto pipeline =
+	    CreatePipeline(key, m_vertex_shader, m_fragment_shader, m_pipeline_layout, true);
 	m_pipelines.push_back({key, pipeline});
 	return pipeline;
+}
+
+vk::Pipeline BlitHelper::GetClearPipeline(PipelineKey key) {
+	const auto cached = std::ranges::find(m_clear_pipelines, key, &Pipeline::key);
+	if (cached != m_clear_pipelines.end()) {
+		return cached->handle;
+	}
+	const std::string_view    type = vk::componentNumericFormat(key.format, 0);
+	std::span<const uint32_t> code = GPU_BLIT_CLEAR_LAYERS_FLOAT_SPV;
+	if (type == "UINT") {
+		code = GPU_BLIT_CLEAR_LAYERS_UINT_SPV;
+	} else if (type == "SINT") {
+		code = GPU_BLIT_CLEAR_LAYERS_SINT_SPV;
+	}
+	const auto vertex   = CompileSPV(GPU_BLIT_CLEAR_LAYERS_SPV, m_graphics.device);
+	const auto fragment = CompileSPV(code, m_graphics.device);
+	const auto pipeline = CreatePipeline(key, vertex, fragment, m_clear_layout, false);
+	m_graphics.device.destroyShaderModule(fragment, nullptr);
+	m_graphics.device.destroyShaderModule(vertex, nullptr);
+	m_clear_pipelines.push_back({key, pipeline});
+	return pipeline;
+}
+
+void BlitHelper::ClearLayers(vk::CommandBuffer command, vk::Format format, uint32_t samples,
+                             const vk::Rect2D& area, const ClearColors& colors, vk::Buffer draws,
+                             uint32_t count) {
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics, GetClearPipeline({samples, format}));
+	command.pushConstants(m_clear_layout, vk::ShaderStageFlagBits::eVertex, 0, sizeof(colors),
+	                      colors.data());
+	const vk::Viewport viewport {0.0f,
+	                             0.0f,
+	                             static_cast<float>(area.extent.width),
+	                             static_cast<float>(area.extent.height),
+	                             0.0f,
+	                             1.0f};
+	command.setViewport(0, 1, &viewport);
+	command.setScissor(0, 1, &area);
+	command.drawIndirect(draws, 0, count, sizeof(vk::DrawIndirectCommand));
+	m_scheduler.GetDynamicState().Invalidate();
 }
 
 void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {

@@ -915,7 +915,12 @@ uint64_t GpuWriteSequence() {
 }
 
 uint64_t MappedRangeSize(uint64_t vaddr, uint64_t size) {
-	return g_virtual_ranges == nullptr ? 0 : g_virtual_ranges->ClampRangeSize(vaddr, size, false);
+	if (g_virtual_ranges == nullptr) {
+		return 0;
+	}
+	// Guest threads map and unmap meanwhile.
+	std::shared_lock state(g_memory_state_mutex);
+	return g_virtual_ranges->ClampRangeSize(vaddr, size, false);
 }
 
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {

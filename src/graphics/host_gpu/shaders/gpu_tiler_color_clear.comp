@@ -4,7 +4,14 @@
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0, std430) buffer Metadata { uint data[]; } metadata;
-layout(set = 0, binding = 1, std430) writeonly buffer Predicates { uint data[]; } predicates;
+// VkDrawIndirectCommand.
+struct Draw {
+	uint vertices;
+	uint instances;
+	uint first_vertex;
+	uint first_instance;
+};
+layout(set = 0, binding = 1, std430) writeonly buffer Draws { Draw data[]; } draws;
 
 layout(push_constant, std430) uniform Check {
 	uint metadata_base;
@@ -39,9 +46,8 @@ void main() {
 	barrier();
 	const uint slot = key >> 5u;
 	const bool hit  = mismatch == 0u && (key & 0x1fu) == 0u && (params.keys & (1u << slot)) != 0u;
-	if (gl_LocalInvocationIndex < Slots) {
-		predicates.data[slice * Slots + gl_LocalInvocationIndex] =
-		    uint(hit && slot == gl_LocalInvocationIndex);
+	if (gl_LocalInvocationIndex == 0u) {
+		draws.data[slice] = Draw(3u, uint(hit), 0u, slice * Slots + slot);
 	}
 	if (hit && params.expand != 0u) {
 		for (uint i = gl_LocalInvocationIndex; i < params.words; i += gl_WorkGroupSize.x) {

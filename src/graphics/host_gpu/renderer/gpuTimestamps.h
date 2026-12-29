@@ -81,6 +81,10 @@ private:
 	uint64_t          m_host_frequency = 0; // Ticks per second of the host domain, 0 = ns.
 	uint64_t          m_cal_device     = 0;
 	int64_t           m_cal_host_ns    = 0;
+	// Added to calibrated times for the statistics. A driver's calibration can be off by a constant
+	// (AMD on Windows: 14.7 ms ahead), which would report a busy queue while the GPU waits. The
+	// guest's timestamps leave it out: with it, Saros lowers its render resolution to the minimum.
+	int64_t           m_host_offset_ns = 0;
 	bool              m_calibrated     = false;
 	uint64_t          m_last_raw       = 0; // Last begin timestamp, to extend across wraps.
 	uint64_t          m_wrap_ns        = 0;

@@ -53,6 +53,7 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheCoverage.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/resourceLookahead.h"
@@ -91,6 +92,7 @@
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
 #include "spirv-tools/libspirv.hpp"
+#include <ranges>
 #include <vulkan/vulkan_format_traits.hpp>
 
 #if __has_include("graphics/host_gpu/renderer/renderTargetBarriers.h")
@@ -132,6 +134,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -260,6 +263,10 @@ struct BufferCacheTestAccess {
   }
 
   static void DrainPublished(BufferCache &cache) { cache.DrainPublished(); }
+
+  static StreamBuffer &StagingRing(BufferCache &cache) {
+    return cache.m_staging_buffer;
+  }
 
   static uint64_t &InPlaceLimit(BufferCache &cache) {
     return cache.m_in_place_limit;
@@ -725,6 +732,15 @@ struct TextureCacheTestAccess {
     cache.DeleteImage(id);
   }
 
+  // The write-backs of half a minute with device memory short, none of them over an image.
+  static void CrowdOutWrittenBack(TextureCache &cache, uint64_t tick) {
+    std::lock_guard lock(cache.m_lock);
+    for (uint64_t i = 0; i < 5000; i++) {
+      cache.NoteWrittenBack({0x0000100000000000ull + i * 0x10000u, 0x10000u},
+                            tick, {}, {});
+    }
+  }
+
   static const Image *Owner(const TextureCache &cache, ImageId id) {
     return cache.m_slot_images.try_get(id);
   }
@@ -1131,7 +1147,11 @@ struct PipelineCacheTestAccess {
                                   std::optional<uint64_t> covered) {
     cache.m_build_key = build;
     cache.m_cache_loaded = loaded;
-    cache.m_loaded_coverage = covered;
+    cache.m_loaded_coverage =
+        covered.has_value()
+            ? std::optional(Libs::Graphics::DriverCacheCoverage::Key(
+                  *covered, cache.RecordedEntries()))
+            : std::nullopt;
     cache.StartBootPrecompile(1, 1);
   }
 
@@ -8132,6 +8152,68 @@ public:
               "critical GC did not publish exact ranges before clearing "
               "Buffer ownership");
 
+      // An earlier download publishes a page while the collection's own download of it is still
+      // queued, and the guest then stores into the clean page: the collection's older bytes must
+      // not land on that store.
+      constexpr uint64_t other_page_offset = first_offset + BufferCache::CACHING_PAGESIZE;
+      constexpr uint32_t guest_store_value = 0x0badf00du;
+      BufferCacheTestAccess::SetGarbageCollectionThresholds(
+          cache, std::numeric_limits<uint64_t>::max(),
+          std::numeric_limits<uint64_t>::max());
+      for (const auto offset : {first_offset, other_page_offset}) {
+        (void)cache.ObtainBuffer(base + offset, sizeof(first_value), true);
+        cache.FillBuffer(base + offset, sizeof(first_value), first_value, false);
+      }
+      for (uint32_t tick = 0; tick < 160; tick++) {
+        cache.RunGarbageCollector();
+      }
+      BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
+      scheduler.DeferPriorityOperation([&] {
+        BufferCacheTestAccess::Tracker(cache).PublishGpuModified(
+            base + first_offset, sizeof(first_value), [] { return true; },
+            [](uint64_t, uint64_t) noexcept {});
+        Libs::LibKernel::Memory::WriteBacking(
+            base + first_offset, &guest_store_value, sizeof(guest_store_value));
+      });
+      cache.RunGarbageCollector();
+      std::memcpy(&first_backing, memory + first_offset, sizeof(first_backing));
+      std::memcpy(&second_backing, memory + other_page_offset,
+                  sizeof(second_backing));
+      Require(name, "guest store during collection",
+              first_backing == guest_store_value &&
+                  second_backing == first_value &&
+                  !cache.IsRegionRegistered(base, allocation_size),
+              "critical GC overwrote a store the guest made into a page an "
+              "earlier download had published");
+
+      // An image written back over memory a buffer holds: the buffer takes the image's bytes too,
+      // except those a buffer write produced since the image's last native write.
+      constexpr uint64_t write_back_offset = first_offset & ~uint64_t{0xff};
+      constexpr uint32_t buffer_old_value = 0x11111111u;
+      constexpr uint32_t image_value = 0x22222222u;
+      (void)cache.ObtainBuffer(base + write_back_offset, 0x300, true);
+      cache.FillBuffer(base + write_back_offset, 0x300, buffer_old_value, false);
+      auto write_back = cache.GetUtilityBuffer(MemoryUsage::Download).MapDownload(0x300, 64);
+      std::fill_n(reinterpret_cast<uint32_t *>(write_back.mapped),
+                  0x300 / sizeof(uint32_t), image_value);
+      write_back.buffer->Flush(write_back.offset, 0x300);
+      cache.TakeImageWriteBack(write_back.buffer->Handle(), write_back.offset,
+                               {base + write_back_offset, 0x300},
+                               {base + write_back_offset + 0x100, 0x100});
+      cache.ReadMemory(base + write_back_offset, 0x300);
+      std::array<uint32_t, 0x300 / sizeof(uint32_t)> written_back{};
+      Libs::LibKernel::Memory::TryReadBacking(
+          base + write_back_offset, written_back.data(), sizeof(written_back));
+      Require(name, "image write-back into a buffer",
+              std::ranges::all_of(std::views::iota(size_t{0}, written_back.size()),
+                                  [&](size_t index) {
+                                    const bool kept = index / 64 == 1;
+                                    return written_back[index] ==
+                                           (kept ? buffer_old_value : image_value);
+                                  }),
+              "a buffer kept its older bytes over an image written back, or lost "
+              "bytes written after the image");
+
       constexpr uint64_t starvation_offset = 0x100000;
       constexpr uint64_t starvation_stride = 2 * BufferCache::CACHING_PAGESIZE;
       constexpr uint32_t starvation_count = 33;
@@ -10635,6 +10717,145 @@ public:
         LibKernel::Memory::KernelMunmap(base, 2 * page) == 0 &&
             LibKernel::Memory::KernelReleaseDirectMemory(direct, 2 * page) == 0,
         "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A guest thread stores into a page of a buffer while the CPU-modified state
+  // of the range is being taken, right after the page's old bytes were: the
+  // store stays reported, or the buffer keeps the old bytes for good.
+  void CheckStoreDuringConsume() {
+    constexpr const char *name = "StoreDuringConsume";
+    // Large enough that the store lands while the range is copied.
+    constexpr uint64_t size = uint64_t{64} << 20u;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size,
+                BufferCache::CACHING_PAGESIZE, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(
+                    &mapped, size, 0x3, 0, direct,
+                    BufferCache::CACHING_PAGESIZE) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::memset(mapped, 0x11, size);
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, size);
+    (void)cache.ObtainBuffer(base, size, false);
+    for (int round = 0; round < 4; round++) {
+      cache.InvalidateMemory(base, size);
+      std::thread guest([&] {
+        while (cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE)) {
+          std::this_thread::yield();
+        }
+        cache.InvalidateMemory(base, sizeof(u32));
+        *static_cast<volatile u32 *>(mapped) = 0x22222222u;
+      });
+      const bool consumed = cache.ConsumeCpuModified(base, size);
+      guest.join();
+      Require(name, "store kept",
+              consumed && cache.IsRegionCpuModified(base, TRACKER_PAGE_SIZE),
+              "a guest store made during the call was dropped");
+      Require(name, "store taken next",
+              cache.ConsumeCpuModified(base, size) &&
+                  !cache.IsRegionCpuModified(base, size),
+              "the kept store was not taken by the next call");
+      scheduler.Finish();
+    }
+    context.UnmapMemory(base, size);
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // One synchronization uploads several buffers, and a later one wraps the
+  // staging ring over the bytes of an earlier one: the earlier buffer still
+  // gets its own bytes.
+  void CheckBdaSyncStagingWrap() {
+    constexpr const char *name = "BdaSyncStagingWrap";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    auto &ring = BufferCacheTestAccess::StagingRing(cache);
+    // The small buffer's bytes lie in the middle of the ring; the large one
+    // does not fit behind them and starts over, across the middle.
+    const auto half = ring.Size() / 2;
+    const auto large = half + 64 * page;
+    const auto size = 2 * page + large;
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, page,
+                0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0,
+                                                         direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::memset(mapped, 0x11, page);
+    std::memset(static_cast<uint8_t *>(mapped) + 2 * page, 0x22, large);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, page);
+    context.MapMemory(base + 2 * page, large);
+    const auto small_id = cache.FindBuffer(base, page);
+    const auto large_id = cache.FindBuffer(base + 2 * page, large);
+    Require(name, "two buffers", small_id != large_id,
+            "the ranges share a buffer");
+    Require(name, "ring position", ring.Map(half, 4).first != nullptr,
+            "the staging ring could not be advanced");
+    ring.Commit();
+    context.PrepareBda();
+    auto readback = CreateHostBuffer(name, 2 * sizeof(u32),
+                                     vk::BufferUsageFlagBits::eTransferDst, {});
+    auto command = scheduler.Current().Handle();
+    const vk::MemoryBarrier before{
+        .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+        .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+    command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                            vk::PipelineStageFlagBits::eTransfer, {}, 1,
+                            &before, 0, nullptr, 0, nullptr);
+    const vk::BufferCopy first{0, 0, sizeof(u32)};
+    const vk::BufferCopy second{large - sizeof(u32), sizeof(u32), sizeof(u32)};
+    command.copyBuffer(cache.GetBuffer(small_id).Handle(), readback.buffer, 1,
+                       &first);
+    command.copyBuffer(cache.GetBuffer(large_id).Handle(), readback.buffer, 1,
+                       &second);
+    const vk::MemoryBarrier after{
+        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+    command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                            vk::PipelineStageFlagBits::eHost, {}, 1, &after, 0,
+                            nullptr, 0, nullptr);
+    scheduler.Finish();
+    const auto values = ReadBuffer(name, readback, 2);
+    Require(name, "own bytes",
+            values[0] == 0x11111111u && values[1] == 0x22222222u,
+            "a buffer took the bytes of one uploaded after it");
+    context.UnmapMemory(base, page);
+    context.UnmapMemory(base + 2 * page, large);
+    scheduler.Finish();
+    DestroyBuffer(&readback);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -13250,6 +13471,47 @@ public:
               ReadCachedTexel(name, context, cleared_alias, {}, {2, 1, 1}) ==
                   std::vector<u32>(2, std::bit_cast<u32>(0.75f)),
           "a depth-to-storage conversion dropped the pending HTile clear");
+
+      // Saros: an image heap creates the color view of new depth memory before
+      // the first depth bind. Nothing was written through it, so the depth
+      // target still starts from its HTile clear, not from the old bytes.
+      constexpr uint64_t sampled_htile_address = base + 0x2b06000;
+      const std::array<float, 2> old_bytes{123.0f, -7.0f};
+      std::memcpy(memory + 0x2b05000, old_bytes.data(), sizeof(old_bytes));
+      auto first_sampled = MakeLinearDesc(
+          base + 0x2b05000, sizeof(old_bytes), vk::Format::eR32Sfloat,
+          Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+          {2, 1, 1}, 1, sizeof(float), 1);
+      const auto first_sampled_id = texture_cache.FindImage(first_sampled);
+      (void)texture_cache.FindTexture(first_sampled_id, first_sampled);
+      auto first_depth = cleared_depth.desc;
+      first_depth.info.data = first_sampled.info.data;
+      first_depth.info.metadata.range = {sampled_htile_address, 0x200};
+      first_depth.info.htile_initial_clear = true;
+      const auto first_depth_id = texture_cache.FindImage(first_depth);
+      (void)texture_cache.FindDepthTarget(first_depth_id, first_depth);
+      Require(name, "HTile clear after an unwritten sampled alias",
+              first_depth_id != first_sampled_id &&
+                  texture_cache.IsMetaCleared(sampled_htile_address, 0),
+              "a depth target kept the old bytes of its sampled alias");
+
+      // Content written through the color view stays.
+      constexpr uint64_t written_htile_address = base + 0x2b08000;
+      auto written_alias = first_sampled;
+      written_alias.info.data.address = base + 0x2b07000;
+      const auto written_alias_id = texture_cache.FindImage(written_alias);
+      (void)texture_cache.FindTexture(written_alias_id, written_alias);
+      texture_cache.MarkGpuWritten(written_alias_id);
+      auto written_depth = first_depth;
+      written_depth.info.data = written_alias.info.data;
+      written_depth.info.metadata.range = {written_htile_address, 0x200};
+      const auto written_depth_id = texture_cache.FindImage(written_depth);
+      (void)texture_cache.FindDepthTarget(written_depth_id, written_depth);
+      Require(name, "written color alias keeps its content as depth",
+              written_depth_id != written_alias_id &&
+                  texture_cache.IsMeta(written_htile_address) &&
+                  !texture_cache.IsMetaCleared(written_htile_address, 0),
+              "a depth target cleared content written through a color view");
 
       constexpr uint64_t stencil_only_htile_address = base + 0x2b11000;
       auto stencil_only =
@@ -17797,7 +18059,7 @@ public:
   void CheckWrittenBackBufferCopy() {
     constexpr const char *name = "WrittenBackBufferCopy";
     constexpr uintptr_t base = 0x000000020e800000ull;
-    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_size = 0x200000;
     constexpr uint64_t stride = 0x40000;
     constexpr uint32_t width = 128;
     constexpr uint32_t height = 128;
@@ -17836,7 +18098,9 @@ public:
       auto &buffers = context.GetBufferCache();
       const auto check = [&](const char *step, uint64_t address,
                              bool gpu_written_buffer, bool written_after,
-                             bool other_layout = false) {
+                             bool other_layout = false,
+                             bool other_format = false,
+                             bool crowded = false) {
         auto desc = MakeLinearDesc(address, image_size, vk::Format::eR32Uint,
                                    Prospero::BufferFormat::k32UInt,
                                    Prospero::ImageType::kColor2D,
@@ -17887,6 +18151,9 @@ public:
                      *reinterpret_cast<const uint32_t *>(address + image_size -
                                                          4) == written),
                 "the write-back did not land in guest memory");
+        if (crowded) {
+          TextureCacheTestAccess::CrowdOutWrittenBack(cache, tick);
+        }
         if (written_after) {
           cache.PrepareGpuBufferWrite(address, image_size,
                                       TextureCache::BufferWriteExtent::Exact);
@@ -17906,6 +18173,13 @@ public:
                                       Prospero::BufferFormat::k32UInt,
                                       Prospero::ImageType::kColor2D,
                                       {again_width, again_height, 1}, 1, 4, 1);
+          again_desc.type = BindingType::Storage;
+          again_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        } else if (other_format) {
+          again_desc = MakeLinearDesc(address, image_size, vk::Format::eR32Sint,
+                                      Prospero::BufferFormat::k32SInt,
+                                      Prospero::ImageType::kColor2D,
+                                      {width, height, 1}, 1, 4, 1);
           again_desc.type = BindingType::Storage;
           again_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
         }
@@ -17936,6 +18210,140 @@ public:
             true);
       check("another image over the written-back memory", base + 3 * stride,
             true, false, true);
+      // Saros writes its 16x16x16 fog noise as 32_UINT once and samples it as
+      // 8_8_8_8_UNORM: the stored bytes are the same texels in either format.
+      check("the image again through another format of its texel size",
+            base + 4 * stride, true, false, false, true);
+      // The same noise after thousands of later write-backs (a fight with
+      // device memory short): the fog went dense again.
+      check("the image again after many later write-backs",
+            base + 4 * stride + stride / 2, true, false, false, true, true);
+      // Saros' virtual-texture pools: a block-compressed image, and the
+      // uncompressed image of its blocks a compute shader writes tiles through.
+      // Either one written back and created again as the other holds the bytes
+      // the first one had, not the older ones of a buffer over the memory.
+      for (const bool from_blocks : {true, false}) {
+        const uint64_t address = base + (from_blocks ? 5 : 6) * stride;
+        constexpr uint64_t pool_size = 64 * 64 * 16;
+        auto pool = MakeLinearDesc(address, pool_size, vk::Format::eBc7UnormBlock,
+                                   Prospero::BufferFormat::kBc7UNorm,
+                                   Prospero::ImageType::kColor2D, {256, 256, 1},
+                                   1, 16, 1);
+        auto raw = MakeLinearDesc(address, pool_size,
+                                  vk::Format::eR32G32B32A32Uint,
+                                  Prospero::BufferFormat::k32_32_32_32UInt,
+                                  Prospero::ImageType::kColor2D, {64, 64, 1}, 1,
+                                  16, 1);
+        raw.type = BindingType::Storage;
+        raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        const auto [buffer, offset] =
+            buffers.ObtainBuffer(address, pool_size, true, false);
+        buffer->Fill(offset, pool_size, from_blocks ? written : buffer_written);
+        auto &first = from_blocks ? pool : raw;
+        const auto first_id = cache.FindImage(first);
+        (void)cache.FindTexture(first_id, first);
+        if (from_blocks) {
+          buffer->Fill(offset, pool_size, buffer_written);
+        } else {
+          vk::ClearValue clear{};
+          clear.color.uint32 = std::array{written, written, written, written};
+          TextureCacheTestAccess::ClearImage(
+              cache, scheduler.Current(), first_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        }
+        cache.MarkGpuWritten(first_id);
+        TextureCacheTestAccess::ConfigureGarbageCollection(
+            cache, std::array{first_id}, 100, UINT64_MAX);
+        Require(name, "texture pool collection",
+                TextureCacheTestAccess::CollectOverLimit(cache, 64ull << 20u,
+                                                         0) == 1,
+                "the collection did not write back the texture pool");
+        if (!from_blocks) {
+          const auto pool_id = cache.FindImage(pool);
+          (void)cache.FindTexture(pool_id, pool);
+          cache.MarkGpuWritten(pool_id);
+        }
+        const auto raw_id = cache.FindImage(raw);
+        (void)cache.FindTexture(raw_id, raw);
+        Require(name, "texture pool after a collection",
+                ReadCachedTexel(name, context, raw_id) ==
+                    std::vector<u32>(4, written),
+                from_blocks ? "tiles of a written-back compressed pool were "
+                              "replaced by a buffer's older bytes"
+                            : "a compressed pool did not take the tiles written "
+                              "back from its uncompressed image");
+      }
+      // The same pools where no write-back record tells the next image: the
+      // compressed image made from the record was released unchanged, later
+      // write-backs crowded the record out, or a written V# that covers far
+      // more memory was bound meanwhile. A buffer over the memory must not
+      // bring its older tiles back (Saros after a respawn, with device memory
+      // short: the suit showed tiles of other textures).
+      enum class PoolCase { ReleasedUnchanged, RecordCrowdedOut, BufferCovered };
+      const std::pair<PoolCase, const char *> pool_cases[] = {
+          {PoolCase::ReleasedUnchanged, "texture pool released unchanged"},
+          {PoolCase::RecordCrowdedOut, "texture pool without its record"},
+          {PoolCase::BufferCovered, "texture pool under a written V#"},
+      };
+      for (const auto &[pool_case, step] : pool_cases) {
+        constexpr uint64_t pool_size = 64 * 64 * 16;
+        const uint64_t address =
+            base + 7 * stride + static_cast<uint64_t>(pool_case) * pool_size;
+        auto pool = MakeLinearDesc(address, pool_size, vk::Format::eBc7UnormBlock,
+                                   Prospero::BufferFormat::kBc7UNorm,
+                                   Prospero::ImageType::kColor2D, {256, 256, 1},
+                                   1, 16, 1);
+        auto raw = MakeLinearDesc(address, pool_size,
+                                  vk::Format::eR32G32B32A32Uint,
+                                  Prospero::BufferFormat::k32_32_32_32UInt,
+                                  Prospero::ImageType::kColor2D, {64, 64, 1}, 1,
+                                  16, 1);
+        raw.type = BindingType::Storage;
+        raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        const auto find = [&](TextureCache::ImageDesc &desc) {
+          const auto id = cache.FindImage(desc);
+          (void)cache.FindTexture(id, desc);
+          return id;
+        };
+        const auto collect = [&](ImageId id) {
+          TextureCacheTestAccess::ConfigureGarbageCollection(
+              cache, std::array{id}, 100, UINT64_MAX);
+          Require(name, step,
+                  TextureCacheTestAccess::CollectOverLimit(
+                      cache, 64ull << 20u, 0) == 1,
+                  "the collection did not write back the texture pool");
+        };
+        const auto [buffer, offset] =
+            buffers.ObtainBuffer(address, pool_size, true, false);
+        buffer->Fill(offset, pool_size, buffer_written);
+        // Released again, so that the image the tiles are written through is the
+        // uncompressed one: both would share the image that exists.
+        TextureCacheTestAccess::DeleteImage(cache, find(pool));
+        const auto raw_id = find(raw);
+        vk::ClearValue clear{};
+        clear.color.uint32 = std::array{written, written, written, written};
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), raw_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        cache.MarkGpuWritten(raw_id);
+        if (pool_case == PoolCase::BufferCovered) {
+          cache.PrepareGpuBufferWrite(
+              base + 7 * stride, stride,
+              TextureCache::BufferWriteExtent::Conservative);
+        }
+        collect(raw_id);
+        if (pool_case == PoolCase::ReleasedUnchanged) {
+          TextureCacheTestAccess::DeleteImage(cache, find(pool));
+        } else {
+          TextureCacheTestAccess::CrowdOutWrittenBack(cache,
+                                                      scheduler.CurrentTick());
+        }
+        const auto again_id = find(raw);
+        Require(name, step,
+                ReadCachedTexel(name, context, again_id) ==
+                    std::vector<u32>(4, written),
+                "written tiles were replaced by a buffer's older bytes");
+      }
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
       context.ShutdownGpu();
@@ -18213,6 +18621,57 @@ public:
                     guest_words[0] == written && guest_words[1] == 0x5a5a5a5au,
                 "the collection wrote an image a buffer write had overlapped "
                 "back over that write, or not the rest of it");
+      }
+      // A buffer still holds GPU-written bytes from before an image was rendered
+      // over them. The collection writes the image back, and the buffer's later
+      // download must not bring the older bytes back. Once a written V# covered
+      // the image, the buffer may hold newer bytes, and those stay.
+      {
+        auto &buffers = context.GetBufferCache();
+        constexpr uint32_t older = 0x13131313u;
+        constexpr uint32_t newer = 0x24242424u;
+        for (const bool covered : {false, true}) {
+          const auto address = base + (covered ? 14 : 13) * stride;
+          (void)buffers.ObtainBuffer(address, image_size, true);
+          buffers.FillBuffer(address, image_size, older, false);
+          const auto rendered_id = written_image(address);
+          Require(name, "buffer under a rendered image",
+                  buffers.IsRegionGpuModified(address, image_size),
+                  "the buffer no longer holds GPU-written bytes there");
+          if (covered) {
+            cache.PrepareGpuBufferWrite(
+                address, image_size,
+                TextureCache::BufferWriteExtent::Conservative);
+            const auto [buffer, offset] =
+                buffers.ObtainBuffer(address, image_size, true);
+            buffer->Fill(offset, image_size, newer);
+          }
+          TextureCacheTestAccess::ConfigureGarbageCollection(
+              cache, std::array{rendered_id}, 400, UINT64_MAX);
+          Require(name, "rendered image freed",
+                  TextureCacheTestAccess::CollectOverLimit(cache, used, 0) ==
+                          1 &&
+                      !contains(rendered_id),
+                  "the collection did not write back and free the image");
+          scheduler.Finish();
+          scheduler.DrainPriorityOperations();
+          buffers.ReadMemory(address, image_size);
+          std::array<uint32_t, image_size / sizeof(uint32_t)> words{};
+          Require(name,
+                  covered ? "newer buffer bytes kept"
+                          : "older buffer bytes not brought back",
+                  Libs::LibKernel::Memory::TryReadBacking(
+                      address, words.data(), sizeof(words)) &&
+                      std::ranges::all_of(words,
+                                          [&](uint32_t word) {
+                                            return word ==
+                                                   (covered ? newer : written);
+                                          }),
+                  covered ? "an image written back replaced what a shader wrote "
+                            "over it since"
+                          : "a buffer's download stored the bytes from before "
+                            "an image was rendered over that image");
+        }
       }
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
@@ -26322,6 +26781,11 @@ public:
               texture_cache.ClearMetaByWrite(htile.address, htile.size) &&
                   !texture_cache.IsHtileExpanded(htile.address, htile.size),
               "a consumed HTile clear left the memory marked expanded");
+      // A larger write fills other metadata that reuses the memory, e.g. the
+      // DCC keys of a color target: the caller must still run it.
+      Require(name, "larger write is not consumed",
+              !texture_cache.ClearMetaByWrite(htile.address, htile.size + 0x100),
+              "a write past the HTile was dropped as a clear of the HTile");
       (void)pass(target, true);
       Require(name, "pass after a consumed clear",
               texture_cache.IsHtileExpanded(htile.address, htile.size) &&
@@ -82275,6 +82739,8 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckColorClearCheck();
     vulkan.CheckConsumedCpuStores();
+    vulkan.CheckStoreDuringConsume();
+    vulkan.CheckBdaSyncStagingWrap();
     vulkan.CheckConsumedConcurrentStores();
     vulkan.CheckWatchedRangeWrites();
     vulkan.CheckUnmappedColorMetadata();
@@ -82565,6 +83031,8 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckColorClearCheck();
     vulkan.CheckConsumedCpuStores();
+    vulkan.CheckStoreDuringConsume();
+    vulkan.CheckBdaSyncStagingWrap();
     vulkan.CheckConsumedConcurrentStores();
     vulkan.CheckWatchedRangeWrites();
     vulkan.CheckDccConstantBlocks();
@@ -83103,6 +83571,8 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckColorClearCheck();
     vulkan.CheckConsumedCpuStores();
+    vulkan.CheckStoreDuringConsume();
+    vulkan.CheckBdaSyncStagingWrap();
     vulkan.CheckConsumedConcurrentStores();
     vulkan.CheckWatchedRangeWrites();
     vulkan.CheckDccConstantBlocks();

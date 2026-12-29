@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/gpuTiming.h"
 #include "common/hostStats.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "imgui.h"
 #include "kernel/memory.h"
@@ -66,6 +67,58 @@ constexpr ImU32 MEDIUM  = IM_COL32(230, 195, 60, 255);
 constexpr ImU32 BAD     = IM_COL32(235, 80, 70, 255);
 constexpr ImU32 NEUTRAL = IM_COL32(160, 160, 160, 255);
 
+// A frame that took clearly longer than the ones before it is logged with what the host did
+// meanwhile, so that the stutters of a play session can be explained from its log. Timers run on
+// several threads and can overlap; they do not add up to the frame time.
+constexpr float HITCH_LOG_MS     = 40.0f;
+constexpr float HITCH_LOG_FACTOR = 1.6f;
+
+[[gnu::format(printf, 1, 2)]] std::string Fmt(const char* format, ...);
+
+struct SlowFrame {
+	float                         ms         = 0.0f;
+	float                         average_ms = 0.0f;
+	CounterTotals                 deltas {};
+	Common::GpuTiming::SyncCounts sync;
+};
+
+void LogSlowFrame(const SlowFrame& frame) {
+	const auto count = [&](Counter counter) {
+		return static_cast<unsigned long long>(frame.deltas[static_cast<size_t>(counter)]);
+	};
+	const auto ms = [&](Counter counter) { return static_cast<double>(count(counter)) / 1e6; };
+	const auto mb = [&](Counter counter) {
+		return static_cast<double>(count(counter)) / (1024.0 * 1024.0);
+	};
+	std::string waits;
+	for (size_t i = 0; i < Common::GpuTiming::SYNC_REASON_COUNT; i++) {
+		const auto wait_ms = static_cast<double>(frame.sync.wait_ns[i]) / 1e6;
+		if (wait_ms >= 1.0) {
+			waits += Fmt("%s%s %.1f", waits.empty() ? "" : ", ",
+			             Common::GpuTiming::SyncReasonName(
+			                 static_cast<Common::GpuTiming::SyncReason>(i)),
+			             wait_ms);
+		}
+	}
+	LOGF("Hitch: %.1f ms (average %.1f); %llu shaders translated %.1f ms, %llu taken prepared %.1f "
+	     "ms, %llu pipelines %.1f ms, waited for builds %.1f ms; GPU thread busy %.1f ms, starved "
+	     "%.1f ms, blocked %.1f ms; waits ms: %s; uploads %.1f MB, downloads %.1f MB, file reads "
+	     "%.1f MB, evictions %llu; present %.1f ms\n",
+	     static_cast<double>(frame.ms), static_cast<double>(frame.average_ms),
+	     count(Counter::ShadersCompiled), ms(Counter::ShaderCompileNs),
+	     count(Counter::ProgramsAdopted), ms(Counter::ProgramAdoptNs),
+	     count(Counter::PipelinesCreated), ms(Counter::PipelineCreateNs),
+	     ms(Counter::PipelineWaitNs), ms(Counter::GpuThreadBusyNs),
+	     static_cast<double>(frame.sync.gpu_thread_starved_ns) / 1e6,
+	     static_cast<double>(frame.sync.gpu_thread_blocked_ns) / 1e6,
+	     waits.empty() ? "none" : waits.c_str(),
+	     mb(Counter::TextureUploadBytes) + mb(Counter::BufferUploadBytes),
+	     mb(Counter::TextureDownloadBytes) + mb(Counter::BufferDownloadBytes),
+	     mb(Counter::GuestFileReadBytes),
+	     count(Counter::TextureEvictions) + count(Counter::BufferEvictions),
+	     ms(Counter::PresentNs));
+}
+
 struct FrameWindow {
 	std::array<float, FRAME_HISTORY> intervals_ms {};
 	size_t                           next         = 0;
@@ -80,8 +133,12 @@ struct FrameWindow {
 	float                            average_ms = 0.0f;
 	std::array<Hitch, HITCH_HISTORY> hitches {};
 	size_t                           next_hitch = 0;
+	Common::GpuTiming::SyncCounts    flip_sync;
 
-	void Record(Clock::time_point now, const CounterTotals& totals) {
+	// Returns the frame that ended when it is worth a log line.
+	std::optional<SlowFrame> Record(Clock::time_point now, const CounterTotals& totals) {
+		std::optional<SlowFrame> slow;
+		const auto               sync = Common::GpuTiming::Sync().Snapshot();
 		if (window_start == Clock::time_point {}) {
 			window_start = now;
 		}
@@ -91,6 +148,13 @@ struct FrameWindow {
 			next               = (next + 1) % FRAME_HISTORY;
 			count              = std::min(count + 1, FRAME_HISTORY);
 			max_ms             = std::max(max_ms, ms);
+			if (average_ms > 0.0f && ms >= HITCH_LOG_MS && ms >= HITCH_LOG_FACTOR * average_ms) {
+				slow.emplace(SlowFrame {
+				    .ms = ms, .average_ms = average_ms, .sync = sync.Since(flip_sync)});
+				for (size_t i = 0; i < totals.size(); i++) {
+					slow->deltas[i] = totals[i] - flip_totals[i];
+				}
+			}
 			if (average_ms > 0.0f && ms > 50.0f && ms >= 2.0f * average_ms) {
 				auto& hitch = hitches[next_hitch];
 				hitch.time  = now;
@@ -104,8 +168,10 @@ struct FrameWindow {
 			average_ms = average_ms > 0.0f ? average_ms * 0.95f + ms * 0.05f : ms;
 		}
 		flip_totals = totals;
+		flip_sync   = sync;
 		last_flip   = now;
 		flips++;
+		return slow;
 	}
 
 	size_t RecentHitches(Clock::time_point now) const {
@@ -812,10 +878,16 @@ void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) n
 	if (!Common::DebugCounters::Enabled()) {
 		return;
 	}
-	std::scoped_lock lock(g_frame_mutex);
-	g_frames.Record(Clock::now(), ReadCounters());
-	g_frames.guest_width  = guest_width;
-	g_frames.guest_height = guest_height;
+	std::optional<SlowFrame> slow;
+	{
+		std::scoped_lock lock(g_frame_mutex);
+		slow                  = g_frames.Record(Clock::now(), ReadCounters());
+		g_frames.guest_width  = guest_width;
+		g_frames.guest_height = guest_height;
+	}
+	if (slow.has_value()) {
+		LogSlowFrame(*slow);
+	}
 }
 
 bool PerformanceOverlayEnabled() noexcept {

@@ -117,6 +117,8 @@ static void PrintUsage() {
 	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
+	::printf("  --frame-generation                   With the FSR upscaler, show an interpolated\n"
+	         "                                       frame between two frames. Default: off.\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>             Virtual vblank frequency. Default: 60.\n");
@@ -235,6 +237,15 @@ static void PrintUsage() {
 	    "  --lookahead-threads <n>              Threads that evaluate the resources of upcoming\n"
 	    "                                       draws and dispatches ahead of the GPU thread\n"
 	    "                                       (0 = off, at most 8). Default: 2.\n");
+	::printf(
+	    "  --mapped-buffer-limit <MiB>          Host-readable game buffers in GPU memory together;\n"
+	    "                                       0 = none. Default: not limited with resizable BAR,\n"
+	    "                                       else half of the small mappable heap.\n");
+	::printf(
+	    "  --readback-buffers <first|window|memory>  With such a limit, which game buffers are\n"
+	    "                                       host-readable: the first ones, or those the game\n"
+	    "                                       reads back, in the mappable heap or in host\n"
+	    "                                       memory. Default: memory.\n");
 	::printf(
 	    "  --prepare-threads <n>                Threads that translate the shaders that earlier\n"
 	    "                                       sessions recorded, at low priority from the boot,\n"
@@ -453,6 +464,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-splash", &ConfigOptions::splash_enabled, false},
     {"--vr", &ConfigOptions::vr_enabled},
     {"--trinity", &ConfigOptions::pro_enabled},
+    {"--frame-generation", &ConfigOptions::frame_generation_enabled},
     {"--amd-cpu", &ConfigOptions::amd_cpu_enabled},
     {"--guest-tsc", &ConfigOptions::guest_tsc_enabled},
     {"--network-connected", &ConfigOptions::network_connected},
@@ -764,6 +776,22 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			if (!ParseUint32(value, options.config.lookahead_threads) ||
 			    options.config.lookahead_threads > 8u) {
 				::printf("invalid lookahead thread count: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--mapped-buffer-limit") {
+			if (!ParseUint32(value, options.config.mapped_buffer_limit_mib)) {
+				::printf("invalid mapped buffer limit: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--readback-buffers") {
+			if (value == "first") {
+				options.config.readback_buffers = Config::ReadbackBuffers::First;
+			} else if (value == "window") {
+				options.config.readback_buffers = Config::ReadbackBuffers::Window;
+			} else if (value == "memory") {
+				options.config.readback_buffers = Config::ReadbackBuffers::Memory;
+			} else {
+				::printf("invalid readback buffer placement: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--prepare-threads") {

@@ -458,10 +458,10 @@ void ValidateProgram(const Program& program) {
 				}
 				if (memory.kind == ResourceKind::IndirectBuffer &&
 				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode()) &&
-				    !memory.SupportsIndirectBufferStore(inst.GetOpcode())) {
+				    !memory.SupportsAssembledBufferStore(inst.GetOpcode())) {
 					return Fail(
 					    "indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
-					    "or formatted DWORD load, or a raw 8/16/32-bit store");
+					    "or formatted DWORD load, or a raw 8/16/32-bit or DWORD x2/x3/x4 store");
 				}
 				const auto access = BufferAccessOf(inst.GetOpcode());
 				const bool packed_formatted =

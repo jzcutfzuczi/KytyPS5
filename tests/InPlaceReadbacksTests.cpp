@@ -157,6 +157,13 @@ void TestCombine() {
         "a slow window does not change a slow BAR's limit");
 
   // Probes that cannot be paired: the one with samples.
+  // The second probe leaves out the large sizes a host with slow reads settled,
+  // and none on a host with fast reads.
+  using Libs::Graphics::InPlaceReadbacks::SizesToConfirm;
+  Check(SizesToConfirm(Host(90, 60, 2000)) == 2,
+        "sizes read far slower than copied are not measured again");
+  Check(SizesToConfirm(clean) == clean.size() && SizesToConfirm({}) == 0,
+        "a host with fast reads measures every size again");
   Check(Libs::Graphics::InPlaceReadbacks::Combine({}, clean).size() ==
                 clean.size() &&
             Libs::Graphics::InPlaceReadbacks::Combine(window, {})

@@ -6,6 +6,7 @@
 #include "configurationListWidget.h"
 #include "controllerPreview.h"
 #include "gameContent.h"
+#include "gameTuning.h"
 #include "titleSound.h"
 #include "updateChecker.h"
 
@@ -300,7 +301,12 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	AddFlag(args, info.skip_overwritten_textures, "--skip-overwritten-textures");
 	AddFlag(args, info.gpu_thread_priority, "--gpu-thread-priority");
 	AddFlag(args, !info.recording_thread, "--no-vulkan-recording-thread");
-	args << "--vblank-frequency" << QString::number(info.vblank_frequency);
+	const bool generate = info.pro_enabled && info.frame_generation &&
+	                      info.pssr_upscaler == Configuration::PssrUpscaler::FSR;
+	args << "--vblank-frequency"
+	     << QString::number(generate ? qMax(info.vblank_frequency,
+	                                        +Configuration::FRAME_GENERATION_VBLANK)
+	                                 : info.vblank_frequency);
 	args << "--console-language" << QString::number(info.console_language);
 	AddFlag(args, info.vulkan_validation_enabled, "--vulkan-validation");
 	AddFlag(args, info.shader_validation_enabled, "--shader-validation");
@@ -333,6 +339,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 			args << "--dlss-folder" << info.dlss_folder;
 		} else if (info.pssr_upscaler == Configuration::PssrUpscaler::FSR) {
 			args << "--fsr-folder" << info.fsr_folder;
+			AddFlag(args, generate, "--frame-generation");
 		}
 	}
 	AddFlag(args, info.amd_cpu_enabled, "--amd-cpu");
@@ -456,6 +463,13 @@ void MainDialog::RunInterpreter(QProcess* process, const Configuration& info, bo
 		QMessageBox::critical(this, tr("Error"), tr("Invalid emulator configuration"));
 		QApplication::quit();
 		return;
+	}
+
+	if (!GameTuning::SyncEngineIni(info, QFileInfo(interpreter).absolutePath())) {
+		QMessageBox::warning(this, tr("Render quality"),
+		                     tr("Render quality and shadow detail are not applied: the game's "
+		                        "engine.ini was not written by this launcher or cannot be "
+		                        "changed."));
 	}
 
 	// Without a terminal, the emulator runs directly.

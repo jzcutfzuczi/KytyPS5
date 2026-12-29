@@ -26,8 +26,10 @@ namespace Libs::Graphics::UnusedLayoutHold {
 // 85 %, 300 frames 98 %; 120 frames held ~140 MiB on average there.
 constexpr uint64_t HoldFrames = 120;
 // Bytes of images kept only by the hold. Loads create several GiB of images that go unused at
-// once; the cap keeps that from staying in memory.
-constexpr uint64_t CapBytes = 512ull << 20u;
+// once; the cap keeps that from staying in memory. One placement of Saros at 4K output is about
+// 560 MiB: with 512 MiB the hold released the title's 3840x2160 interface image although 5 GiB
+// were free, and the frame that created it again showed old memory as white blocks.
+constexpr uint64_t CapBytes = 1536ull << 20u;
 // Memory kept free below the point where memory is short (TextureCache::UpdateLayoutHolds): the
 // hold may only use what is left above it, so it does not carry a card to that point by itself.
 constexpr uint64_t HeadroomBytes = 256ull << 20u;

@@ -1364,6 +1364,11 @@ void CommandProcessor::SubmitForIdleGpu() {
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
 void CommandProcessor::CountDraw() {
 	SubmitForIdleGpu();
+	if (m_gpu_idle_submit && CurrentBuffer().CommandCount() >= IdleSubmitCommands &&
+	    m_renderer.GetPipelineCache().EnumeratesLargeHeap(m_sh_ctx.GetPs().ps_regs.data_addr)) {
+		const Common::GpuTiming::SyncScope sync_reason(Common::GpuTiming::SyncReason::GpuIdle);
+		GetScheduler().Flush();
+	}
 	if (m_flush_draws == 0) {
 		return;
 	}
