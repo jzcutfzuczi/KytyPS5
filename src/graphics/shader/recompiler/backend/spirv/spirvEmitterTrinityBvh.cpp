@@ -19,6 +19,10 @@ struct Bvh8Emitter {
 	const uint32_t u = TypeU32(s), f = TypeF32(s), b = TypeBool(s), w = TypeU64(s);
 	const uint32_t v4 = TypeU32Vector(s, 4), v3 = TypeF32Vector(s, 3);
 	uint32_t triangle_function = 0, boxes_function = 0;
+	// The instance this invocation entered last: its node, its tree, a hash of the ray, and the
+	// distance up to which the walk is known to hold no further hit (the shortest ray and the
+	// closest reported hit since).
+	uint32_t entered_node = 0, entered_tree = 0, entered_ray = 0, entered_clear = 0;
 
 	uint32_t C(uint32_t x) { return ConstantU32(s, x); }
 	uint32_t And(uint32_t x, uint32_t y) { return Binary(s, spv::OpBitwiseAnd, u, x, y); }
@@ -144,7 +148,8 @@ struct Bvh8Emitter {
 		End(Make(v4, result));
 	}
 
-	uint32_t Instance(uint32_t block, uint32_t flags, uint32_t mask, Vec3 org, Vec3 dir) {
+	uint32_t Instance(uint32_t node, uint32_t block, uint32_t tree, uint32_t flags, uint32_t mask,
+	                  uint32_t extent, Vec3 org, Vec3 dir) {
 		const auto lo = Word(block, C(12)), hi = Word(block, C(13));
 		const auto inst_flags = Shr(hi, 22);
 		auto merged = Or(And(Or(flags, inst_flags), C(0x3f0)), And(inst_flags, C(4)));
@@ -157,7 +162,15 @@ struct Bvh8Emitter {
 		dst[2] = lo;
 		dst[3] = Or(And(hi, C(0x3fffff)), Shl(merged, 22));
 		dst[6] = And(user, C(0xffffff));
-		dst[7] = Choose(Eq(And(mask, Shr(user, 24)), C(0)), C(~0u), Word(block, C(14)));
+		const auto ray = RayHash(org, dir);
+		const auto entered = Both(Ne(And(mask, Shr(user, 24)), C(0)), Not(Repeated(node, block, tree, ray, extent)));
+		EmitIfCondition(s, entered, [&] {
+			Store(entered_node, node);
+			Store(entered_tree, tree);
+			Store(entered_ray, ray);
+			Store(entered_clear, extent);
+		});
+		dst[7] = Choose(entered, Word(block, C(14)), C(~0u));
 		Vec3 transformed_org, transformed_dir;
 		for (uint32_t axis = 0; axis < 3; ++axis) {
 			Vec3 row;
@@ -172,9 +185,49 @@ struct Bvh8Emitter {
 		return Result(dst, transformed_org, transformed_dir, C(1));
 	}
 
+	uint32_t Private(uint32_t type) {
+		return s.builder.DefineGlobalVariable(TypePointer(s, spv::StorageClassPrivate, type),
+		    spv::StorageClassPrivate, s.builder.Constant(spv::OpConstantNull, type));
+	}
+	uint32_t Load(uint32_t type, uint32_t variable) { return Unary(s, spv::OpLoad, type, variable); }
+	void Store(uint32_t variable, uint32_t value) { s.builder.AddFunction(spv::OpStore, variable, value); }
+	uint32_t RayHash(const Vec3& org, const Vec3& dir) {
+		auto hash = C(0x9e3779b9);
+		for (const auto value: {org[0], org[1], org[2], dir[0], dir[1], dir[2]}) {
+			hash = Binary(s, spv::OpIMul, u, Binary(s, spv::OpBitwiseXor, u, hash, Raw(value)), C(0x01000193));
+			hash = Binary(s, spv::OpBitwiseXor, u, hash, Shr(hash, 15));
+		}
+		return hash;
+	}
+	uint32_t Repeated(uint32_t node, uint32_t block, uint32_t tree, uint32_t ray, uint32_t extent);
+	void Shorten(uint32_t distance) {
+		const auto clear = Load(f, entered_clear);
+		Store(entered_clear, Select(s, f, Fcmp(spv::OpFOrdLessThan, distance, clear), distance, clear));
+	}
 	void DefineBoxes();
 	void DefineIntersect();
 };
+
+// Scenes place the same mesh several times at the same spot (Saros has seven copies of a large one in
+// its first hall), and every ray walked each copy. A copy of the instance walked last, same tree and
+// same transform, has no hit closer than the ones reported then. Once the ray is that short, its node
+// is reported as masked out. A hit the shader rejected leaves the ray longer, so the copy is walked.
+uint32_t Bvh8Emitter::Repeated(uint32_t node, uint32_t block, uint32_t tree, uint32_t ray,
+                               uint32_t extent) {
+	const auto last = Load(w, entered_node);
+	const auto comparable = Both(Both(Ne(last, ConstantU64(s, 0)), Ne(last, node)),
+	    Both(Both(Eq(Load(w, entered_tree), tree), Eq(Load(u, entered_ray), ray)),
+	        // The shader divides the hit distance itself: allow for its rounding.
+	        Fcmp(spv::OpFOrdLessThanEqual, extent, Fop(spv::OpFMul, Load(f, entered_clear),
+	            ConstantF32Value(s, 1.000001f)))));
+	return EmitValueOrDefaultIfCondition(s, comparable, b, ConstantBool(s, false), [&] {
+		const auto last_block = BvhNode(s, last);
+		auto difference = C(0);
+		for (uint32_t i = 0; i < 16; ++i)
+			difference = Or(difference, Binary(s, spv::OpBitwiseXor, u, Word(block, C(i)), Word(last_block, C(i))));
+		return Eq(difference, C(0));
+	});
+}
 
 void Bvh8Emitter::DefineBoxes() {
 	const auto result_type = s.builder.Type(spv::OpTypeStruct, v4, v4);
@@ -368,9 +421,10 @@ void Bvh8Emitter::DefineIntersect() {
 	}
 	const auto default_result = Result(invalid, org, dir, C(0));
 	const auto value = EmitValueOrDefaultIfCondition(s, Both(instance, available), result_type, default_result, [&] {
-		return Instance(block, flags, mask, org, dir);
+		return Instance(first, block, encoded_base, flags, mask, extent, org, dir);
 	});
 	const auto result = EmitValueOrDefaultIfCondition(s, Both(Not(instance), valid), result_type, value, [&] {
+		Shorten(extent);
 		const auto second_address = Binary(s, spv::OpIAdd, w, address, fetch_size);
 		const auto next_first = follow(address, first, fetch_size, Both(big, usable(second_address)));
 		const auto next_second = tail(second_address, next_first);
@@ -389,6 +443,9 @@ void Bvh8Emitter::DefineIntersect() {
 					return Call(v4, triangle_function, std::array{first, C(slot), flags, d[3], a[5], a[6]});
 				});
 				for (uint32_t i = 0; i < 4; ++i) dst[slot * 4 + i] = Extract(u, hit, i);
+				EmitIfCondition(s, Ne(dst[slot * 4], C(0x7f800000)), [&] {
+					Shorten(Fop(spv::OpFDiv, Float(dst[slot * 4]), Float(dst[slot * 4 + 1])));
+				});
 				dst[8 + slot] = slot == 0 ? shape : Choose(pair, shape, C(~0u));
 			}
 			return Result(dst, org, dir, C(0));
@@ -473,6 +530,10 @@ void Bvh8Emitter::DefineIntersect() {
 void DefineTrinityBvhIntersect(EmitterState& s) {
 	if (!s.program.info.bvh8) return;
 	Bvh8Emitter e {s};
+	e.entered_node = e.Private(e.w);
+	e.entered_tree = e.Private(e.w);
+	e.entered_ray = e.Private(e.u);
+	e.entered_clear = e.Private(e.f);
 	e.DefineTriangle();
 	e.DefineBoxes();
 	e.DefineIntersect();

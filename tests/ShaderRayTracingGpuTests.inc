@@ -287,6 +287,83 @@ TestCase TrinityBvhAliases() {
   return test;
 }
 
+// A ray that walked an instance skips an exact copy of it, unless the copy can still change the
+// result: another ray, a longer ray, a rejected hit, another transform or an instance not walked.
+TestCase TrinityBvhInstanceCopies() {
+  TestCase test;
+  test.name = "TrinityBvhInstanceCopies";
+  constexpr u32 NodeStart = 4096, OutputStart = 2048, GuestBase = 0x10000, Lanes = 32, Child = 0x98;
+  constexpr u32 First = 1 * 8 + 6, Copy = 20 * 8 + 6, Moved = 21 * 8 + 6, Triangle = 0, Nothing = 7;
+  const auto bits = [](float x) { return std::bit_cast<u32>(x); };
+  test.initial.resize(NodeStart + 256 * 16);
+  auto& data = test.initial;
+  const std::array<float, 12> vertices {-1,-1,2, 1,-1,2, 0,1,2, 2,1,2};
+  for (u32 i = 0; i < vertices.size(); ++i) data[NodeStart + i] = bits(vertices[i]);
+  data[NodeStart + 15] = 0x8484;
+  const std::array<float, 12> matrix {2,0,0,1, 0,3,0,-2, 0,0,4,3};
+  for (const u32 node : {First, Copy, Moved}) {
+    const u32 base = NodeStart + node / 8 * 16;
+    for (u32 i = 0; i < matrix.size(); ++i) data[base + i] = bits(matrix[i]);
+    data[base + 12] = 0x1000;
+    data[base + 14] = Child;
+    data[base + 15] = 0x04123456;
+  }
+  data[NodeStart + Moved / 8 * 16 + 3] = bits(1.5f);
+  struct Step { u32 node; float extent; u32 mask = 4; float x = 0; };
+  struct Walk { std::array<Step, 3> steps; bool skipped; };
+  const std::array<Walk, 8> walks {{
+      {{{{First, 20}, {Nothing, 20}, {Copy, 20}}}, true},
+      {{{{First, 20}, {Nothing, 20}, {Copy, 20, 4, 0.5f}}}, false},
+      {{{{First, 5}, {Nothing, 5}, {Copy, 20}}}, false},
+      {{{{First, 20}, {Triangle, 20}, {Copy, 20}}}, false}, // The hit at 2 was rejected.
+      {{{{First, 20}, {Triangle, 20}, {Copy, 2}}}, true},   // The hit at 2 was taken.
+      {{{{First, 20}, {Nothing, 20}, {Moved, 20}}}, false},
+      {{{{First, 20}, {Nothing, 20}, {First, 20}}}, false},
+      {{{{First, 20, 2}, {Nothing, 20}, {Copy, 20}}}, false},
+  }};
+  for (u32 lane = 0; lane < Lanes; ++lane)
+    for (u32 step = 0; step < 3; ++step) {
+      const auto& ray = walks[lane % walks.size()].steps[step];
+      const u32 input = lane * 64 + step * 16;
+      data[input + 2] = bits(ray.extent); data[input + 3] = ray.mask;
+      data[input + 4] = bits(ray.x); data[input + 9] = bits(1); data[input + 10] = ray.node;
+    }
+  test.expected = data;
+  for (u32 lane = 0; lane < Lanes; ++lane) {
+    const auto& walk = walks[lane % walks.size()];
+    test.expected[OutputStart + lane * 16] = walk.steps[0].mask == 4 ? Child : ~0u;
+    test.expected[OutputStart + lane * 16 + 1] = walk.steps[1].node == Triangle ? bits(-8) : ~0u;
+    test.expected[OutputStart + lane * 16 + 2] = walk.skipped ? ~0u : Child;
+  }
+  auto& code = test.code;
+  AppendSMovLiteral(&code, 8, GuestBase >> 8);
+  AppendSMovLiteral(&code, 9, 0);
+  AppendSMovLiteral(&code, 10, 255);
+  AppendSMovLiteral(&code, 11, 0x81c00000);
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(8), 0));
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(4), 0));
+  for (u32 step = 0; step < 3; ++step) {
+    for (u32 offset : {0u,4u,8u})
+      code.insert(code.end(), {EncodeMubuf0(offset == 8 ? 0x0f : 0x0e, step * 64 + offset * 4),
+          EncodeMubuf1(4 + offset, 0, 1)});
+    code.insert(code.end(), {EncodeMimg0(0xe5, 15, 2, false, 0, true), EncodeMimg1(32, 4, 2),
+        0x08070605, 0x00000e0b});
+    // Every result is stored: an intersection whose result is unused is dropped.
+    AppendStoreVgprAtLaneDwordOffset(&code, step == 1 ? 32 : 39, 2, OutputStart + step);
+  }
+  AppendEnd(&code);
+  test.bda_mappings = {{GuestBase, NodeStart * sizeof(u32)}};
+  test.compute_info.wave_size = 32;
+  test.compute_info.threads_num[0] = Lanes;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  test.decoded_counts = {{"IMAGE_BVH8_INTERSECT_RAY", 3}};
+  test.required_spirv = {"trinity_bvh_intersect"};
+  test.max_spirv_words = 20000;
+  return test;
+}
+
 std::vector<TestCase> TrinityBvhCases() {
   return {TrinityBvhIntersections(false, true, false, false),
           TrinityBvhIntersections(false, true, true, true),
@@ -299,7 +376,7 @@ std::vector<TestCase> TrinityBvhCases() {
           TrinityBvhIntersections(true, true, true, true, 0, false, 64),
           TrinityBvhIntersections(false, true, false, false, 0, false, 32, true),
           TrinityBvhIntersections(true, true, false, false, 0, false, 32, true),
-          TrinityBvhAliases()};
+          TrinityBvhAliases(), TrinityBvhInstanceCopies()};
 }
 
 TestCase TrinityStack(u32 wave_size, u32 capacity, bool storage = false) {

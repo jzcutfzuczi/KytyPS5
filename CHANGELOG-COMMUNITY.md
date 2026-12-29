@@ -6,6 +6,21 @@ Everything new in v0.1.26 is included. This file lists only what this build adds
 
 Unofficial test build. Please do not report its problems to the KytyPS5 or CarRamRod-963 projects.
 
+## New in v3
+
+- **Much faster ray tracing in the first large hall and around it** (PS5 Pro mode). The game places the same large object several times at exactly the same spot, and every ray searched each copy. Exact copies are now skipped.
+
+| Standing still, Pro mode, FSR, Balanced | v2 | v3 |
+|---|---|---|
+| First large hall | 24-25 fps | **32-36 fps** |
+| In front of the hall | 38 fps | **43 fps** |
+| Room below the hall | 30-33 fps | **37-39 fps** |
+| Three other places | 36-48 fps | about the same |
+
+Real frames, no generated ones, one or two runs per place. Pictures of the hall looked the same before and after.
+
+Only the emulator changed. To update from v2, extract v3 over your old folder: settings, saves and shader cache stay.
+
 ## Performance
 
 Measured on an RX 9070 XT (Resizable BAR off), Core Ultra 5 250KF Plus, 2560x1440, HDR. Real frames, no generated ones.
@@ -21,6 +36,8 @@ Measured on an RX 9070 XT (Resizable BAR off), Core Ultra 5 250KF Plus, 2560x144
 |---|---|---|
 | Turning the camera at a cave exit (average) | 44-45 fps | **47-48 fps** |
 | Standing still, six places | 36-48 fps | **37-50 fps** |
+
+"This build" in this section is v2; see above for v3.
 
 | Render quality in the launcher (Pro mode, FSR) | Original | Balanced | Performance |
 |---|---|---|---|
@@ -69,10 +86,10 @@ What made the difference:
 ## Known problems
 
 - **Glowing orbs can turn into large solid white squares.** Cause not found yet. If you see it, try turning off "Skip overwritten textures" in the launcher; it is not confirmed that this helps.
-- **The start of the game is slow:** 17 to 29 real fps in the first large hall and in front of it (RX 9070 XT, Balanced).
+- **The start of the game is still the slowest part:** about 32 to 43 real fps standing still in the first large hall and around it (RX 9070 XT, Balanced), less while moving or loading.
 - **Stutter on the first run through an area,** sometimes over a second, while shaders are built. It gets better the more you play. Keep the folder `_PipelineCache` when you update.
 - **Frame generation draws blocky edges and small squares around fast glowing projectiles.** Turn off "Frame generation" in the launcher for a clean picture.
-- White squares were still seen briefly once while loading at a first start. Cause not found yet.
+- Squares or other artifacts were seen briefly a few times on loading screens. Cause not found yet.
 - Hair can turn white against bright light.
 - Black surfaces or dark bands can appear on rocks and floors, mostly after long play or with low video memory.
 - Shadows can hang behind for a moment while running.
@@ -82,4 +99,4 @@ What made the difference:
 ## Not tested
 
 - Any system other than the one above: other Radeon cards, NVIDIA, Intel, Resizable BAR on, other resolutions.
-- A long play session or the whole game with exactly this build.
+- A long play session, many fights or the whole game with exactly this build.
