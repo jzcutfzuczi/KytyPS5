@@ -124,6 +124,13 @@ void BufferCache::ChangeRegister(BufferId id) {
 	const auto size_pages = pages.last_exclusive - pages.first;
 	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
 	if constexpr (insert) {
+		// Parts whose last use is not known (from a joined buffer) count as used now.
+		const auto granules = ((buffer.CpuAddress() + buffer.Size() - 1) >> UseGranuleBits) -
+		                      (buffer.CpuAddress() >> UseGranuleBits) + 1;
+		buffer.use_times.resize(granules, 0);
+		for (auto& used: buffer.use_times) {
+			used = used != 0 ? used : m_use_clock;
+		}
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_total_used_memory += buffer.Size();
 		buffer.lru_id         = m_lru_cache.Insert(id, m_gc_tick);
@@ -235,6 +242,8 @@ bool BufferCache::NoteBdaAccess(uint64_t address, uint64_t window_start) {
 	}
 	// A shader read the buffer through the page table, whether or not the access was made.
 	auto& buffer = m_slot_buffers[*owner];
+	NoteUse(buffer, address, 1);
+	buffer.bda_ever = true;
 	if (m_bda_lazy) {
 		MarkBdaRead(buffer);
 	}
@@ -338,6 +347,7 @@ void BufferCache::KeepAccessedBdaBuffers() {
 		}
 		return buffer.bda_watch_tick == 0;
 	});
+	m_release_lost     = m_release_lost || m_bda_reports_lost;
 	m_bda_reports_lost = false;
 }
 
@@ -1713,6 +1723,16 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	if (accumulate_stream_score) {
 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
 	}
+	const auto first_granule =
+	    (overlap.CpuAddress() >> UseGranuleBits) - (new_buffer.CpuAddress() >> UseGranuleBits);
+	if (new_buffer.use_times.size() < first_granule + overlap.use_times.size()) {
+		new_buffer.use_times.resize(first_granule + overlap.use_times.size(), 0);
+	}
+	for (size_t i = 0; i < overlap.use_times.size(); ++i) {
+		auto& used = new_buffer.use_times[first_granule + i];
+		used       = std::max(used, overlap.use_times[i]);
+	}
+	new_buffer.bda_ever = new_buffer.bda_ever || overlap.bda_ever;
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
 	DeleteBuffer(overlap_id);
@@ -1966,6 +1986,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
+	NoteUse(buffer, vaddr, size);
 	if (is_written) {
 		NoteGpuWrite(vaddr, size);
 	}
@@ -1991,6 +2012,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
 			TouchBuffer(buffer);
+			NoteUse(buffer, vaddr, size);
 			(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
 			return {&buffer, buffer.Offset(vaddr)};
 		}
@@ -2326,11 +2348,19 @@ void BufferCache::RunGarbageCollector() {
 	ProbeBdaReaders();
 	KeepAccessedBdaBuffers();
 	const auto tick = m_gc_tick++;
+	m_use_clock     = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - m_start_time)
+                          .count()) +
+	              1;
 	MoveReadbackBuffers();
 	if (m_graphics.CanReportMemoryUsage()) {
 		UpdateGcMarks();
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+		const auto device   = m_graphics.SampleMemoryHeaps().device;
+		m_over_limit =
+		    device.budget != 0 && device.usage > MemoryBudget::UsageLimit(device.budget);
 	}
+	ReleaseUnusedParts();
 	// Below the memory trigger a cached buffer costs nothing but memory, unless BDA accesses are in
 	// use: then every guest store into its pages is synchronized into it at the next command
 	// ordering point, and its pages are write-protected again, whether or not anything still reads
@@ -2355,6 +2385,9 @@ void BufferCache::RunGarbageCollector() {
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
 		if (dirty && !aggressive) {
 			return false;
+		}
+		if (IsBdaPinned(buffer.CpuAddress(), buffer.Size())) {
+			return false; // Its parts without a pin are released (ReleaseUnusedParts).
 		}
 		if (m_bda_in_use) {
 			// Shaders may still use the buffer through the page table: they report it while it
@@ -2414,6 +2447,378 @@ void BufferCache::RunGarbageCollector() {
 		Unregister(id);
 		m_slot_buffers.erase(id);
 	}
+}
+
+void BufferCache::NoteLostBdaAccess(uint64_t address) {
+	const auto [pin, first] = m_bda_pins.try_emplace(address >> UseGranuleBits, 0);
+	// The pages of one dispatch arrive together: they are one loss.
+	if (first) {
+		pin->second = m_use_clock + BdaPinMs;
+	} else if (pin->second <= m_use_clock) {
+		pin->second = m_use_clock + BdaPinAgainMs;
+	}
+}
+
+bool BufferCache::IsBdaPinned(uint64_t vaddr, uint64_t size) const {
+	const auto last = (vaddr + size - 1) >> UseGranuleBits;
+	for (auto it = m_bda_pins.lower_bound(vaddr >> UseGranuleBits);
+	     it != m_bda_pins.end() && it->first <= last; ++it) {
+		if (it->second > m_use_clock) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void BufferCache::NoteUse(Buffer& buffer, uint64_t vaddr, uint64_t size) const {
+	const auto base  = buffer.CpuAddress() >> UseGranuleBits;
+	const auto first = (vaddr >> UseGranuleBits) - base;
+	const auto last  = std::min<uint64_t>(((vaddr + size - 1) >> UseGranuleBits) - base + 1,
+	                                      buffer.use_times.size());
+	for (auto granule = first; granule < last; ++granule) {
+		buffer.use_times[granule] = m_use_clock;
+	}
+}
+
+void BufferCache::PlanRelease(uint64_t tick) {
+	const bool urgent = m_total_used_memory >= m_critical_gc_memory;
+	const auto idle   = m_over_limit ? ReleaseOverIdleMs : urgent ? ReleaseUrgentMs : ReleaseIdleMs;
+	const auto round  = m_over_limit ? ReleaseOverRoundBytes : ReleaseRoundBytes;
+	if (m_use_clock <= idle) {
+		return;
+	}
+	const auto limit = m_use_clock - idle;
+	struct Candidate {
+		ReleasePlan plan;
+		uint64_t    bytes = 0;
+	};
+	std::vector<Candidate> candidates;
+	for (const auto& [address, id]: m_buffers) {
+		const auto& buffer = m_slot_buffers[id];
+		// Buffers in host memory do not take device memory.
+		if (buffer.IsHostReadable() || (buffer.bda_ever && !urgent)) {
+			continue;
+		}
+		Candidate  candidate {.plan = {.address = address, .id = id, .parts = {}}};
+		const auto end  = address + buffer.Size();
+		const auto base = address >> UseGranuleBits;
+		const bool pinned = IsBdaPinned(address, buffer.Size());
+		const auto idle_granule = [&](size_t i) {
+			return buffer.use_times[i] < limit &&
+			       !(pinned && IsBdaPinned((base + i) << UseGranuleBits, 1));
+		};
+		for (size_t i = 0; i < buffer.use_times.size();) {
+			if (!idle_granule(i)) {
+				++i;
+				continue;
+			}
+			const auto first = i;
+			while (i < buffer.use_times.size() && idle_granule(i)) {
+				++i;
+			}
+			const auto begin = std::max(address, (base + first) << UseGranuleBits);
+			const auto stop  = std::min(end, (base + i) << UseGranuleBits);
+			if (stop - begin >= ReleaseMinPart || stop - begin == buffer.Size()) {
+				candidate.plan.parts.push_back({begin, stop - begin});
+				candidate.bytes += stop - begin;
+			}
+		}
+		// Moving the used parts costs a copy of them and memory for both for a moment.
+		if (candidate.bytes != buffer.Size() &&
+		    (candidate.bytes < ReleaseMinTotal || candidate.bytes < buffer.Size() / 8)) {
+			continue;
+		}
+		candidates.push_back(std::move(candidate));
+	}
+	std::ranges::sort(candidates, std::greater {}, &Candidate::bytes);
+	uint64_t total = 0;
+	for (auto& candidate: candidates) {
+		if (m_release_plans.size() == ReleaseRoundBuffers ||
+		    (total != 0 && total + candidate.bytes > round)) {
+			continue;
+		}
+		total += candidate.bytes;
+		auto&      buffer    = m_slot_buffers[candidate.plan.id];
+		const bool watched   = IsBdaWatched(buffer);
+		buffer.release_watch = true;
+		if (!watched) {
+			WriteBdaEntries(buffer);
+		}
+		m_release_plans.push_back(std::move(candidate.plan));
+	}
+	m_release_start   = tick;
+	m_release_clock   = m_use_clock;
+	m_release_written = tick;
+	m_release_plan   = 0;
+	m_release_part   = 0;
+	m_release_offset = 0;
+	m_release_lost   = false;
+}
+
+bool BufferCache::WriteBackPart(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+	std::vector<vk::BufferCopy> copies;
+	uint64_t                    total = 0;
+	m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
+		copies.emplace_back(buffer.Offset(begin), total, end - begin);
+		total += Common::AlignUp(end - begin, 64);
+	});
+	if (total == 0) {
+		return true;
+	}
+	const auto [mapped, offset] = m_download_buffer.Map(total, 64, false);
+	if (mapped == nullptr) {
+		return false; // The ring is still held by submissions in flight.
+	}
+	m_download_buffer.Commit();
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total);
+	for (auto& copy: copies) {
+		copy.dstOffset += offset;
+	}
+	m_scheduler.Current().EndRendering();
+	const auto        native = m_scheduler.Current().Handle();
+	vk::MemoryBarrier barrier {};
+	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0, nullptr, 0,
+	                       nullptr);
+	native.copyBuffer(buffer.Handle(), m_download_buffer.Handle(),
+	                  static_cast<uint32_t>(copies.size()), copies.data());
+	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands |
+	                           vk::PipelineStageFlagBits::eHost,
+	                       {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	// Published like a copy a guest thread makes: only pages still GPU-dirty, and nothing once the
+	// GPU thread recorded another write over the range (NoteGpuWrite). The bytes lie in the ring,
+	// so the buffer's deletion need not wait for it (no buffer_id).
+	auto write_back       = std::make_shared<GuestCopy>();
+	write_back->base      = vaddr;
+	write_back->size      = size;
+	write_back->wait_tick = m_scheduler.CurrentTick();
+	m_guest_copies.push_back(write_back);
+	m_scheduler.DeferPriorityOperation(
+	    [this, write_back, mapped, offset, total, buffer_address = buffer.CpuAddress(),
+	     copies = std::move(copies)] {
+		    m_download_buffer.Invalidate(offset, total);
+		    const Common::GuestStoreScope store_path(Common::GuestStorePath::BufferReadback,
+		                                             buffer_address);
+		    std::vector<Published> published;
+		    size_t                 next = 0;
+		    const auto             end  = write_back->base + write_back->size;
+		    for (auto page = write_back->base; page < end; page += CACHING_PAGESIZE) {
+			    while (next < copies.size() &&
+			           buffer_address + copies[next].srcOffset + copies[next].size <= page) {
+				    ++next;
+			    }
+			    if (next == copies.size()) {
+				    break;
+			    }
+			    m_memory_tracker.PublishGpuModified(
+			        page, std::min(CACHING_PAGESIZE, end - page),
+			        [&] { return write_back->current.load(std::memory_order_acquire); },
+			        [&](uint64_t address, uint64_t bytes) noexcept {
+				        for (auto i = next; i < copies.size(); ++i) {
+					        const auto start = buffer_address + copies[i].srcOffset;
+					        if (start >= address + bytes) {
+						        break;
+					        }
+					        const auto from = std::max(address, start);
+					        const auto to   = std::min(address + bytes, start + copies[i].size);
+					        if (from < to) {
+						        Libs::LibKernel::Memory::WriteBacking(
+						            from, mapped + (copies[i].dstOffset - offset) + (from - start),
+						            to - from);
+					        }
+				        }
+				        published.push_back({address, bytes});
+			        });
+		    }
+		    if (!published.empty()) {
+			    std::lock_guard lock(m_published_mutex);
+			    m_published.insert(m_published.end(), published.begin(), published.end());
+			    m_published_pending.store(true, std::memory_order_release);
+		    }
+		    write_back->finished.store(true, std::memory_order_release);
+		    write_back->finished.notify_all();
+	    },
+	    GuestWrites {vaddr, size});
+	return true;
+}
+
+bool BufferCache::WriteBackReleasedParts() {
+	uint64_t share = m_over_limit ? ReleaseOverWriteBack : ReleaseWriteBack;
+	while (m_release_plan < m_release_plans.size()) {
+		const auto& plan = m_release_plans[m_release_plan];
+		const auto  it   = m_buffers.find(plan.address);
+		if (m_release_part == plan.parts.size() || it == m_buffers.end() || it->second != plan.id) {
+			++m_release_plan;
+			m_release_part   = 0;
+			m_release_offset = 0;
+			continue;
+		}
+		const auto& part = plan.parts[m_release_part];
+		if (m_release_offset == part.size) {
+			++m_release_part;
+			m_release_offset = 0;
+			continue;
+		}
+		if (share == 0) {
+			return false;
+		}
+		const auto address = part.address + m_release_offset;
+		const auto size    = std::min(part.size - m_release_offset, UseGranule);
+		if (!WriteBackPart(m_slot_buffers[plan.id], address, size)) {
+			return false;
+		}
+		m_release_offset += size;
+		share -= std::min(share, m_gpu_modified_ranges.Intersects(address, size) ? size : 0);
+	}
+	return true;
+}
+
+uint64_t BufferCache::ReleaseParts(const ReleasePlan& plan) {
+	const auto it = m_buffers.find(plan.address);
+	if (it == m_buffers.end() || it->second != plan.id) {
+		return 0;
+	}
+	auto& buffer         = m_slot_buffers[plan.id];
+	buffer.release_watch = false;
+	const auto unwatch   = [&] {
+		if (!IsBdaWatched(buffer)) {
+			WriteBdaEntries(buffer);
+		}
+		return uint64_t {0};
+	};
+	if (m_release_lost) {
+		return unwatch();
+	}
+	// What of the planned parts nothing used since, and guest memory holds.
+	const auto              end  = plan.address + buffer.Size();
+	const auto              base = plan.address >> UseGranuleBits;
+	std::vector<GuestRange> released;
+	uint64_t                bytes = 0;
+	const auto              flush = [&](uint64_t begin, uint64_t stop) {
+		if (stop > begin && (stop - begin >= ReleaseMinPart || stop - begin == buffer.Size())) {
+			released.push_back({begin, stop - begin});
+			bytes += stop - begin;
+		}
+	};
+	for (const auto& part: plan.parts) {
+		auto begin = part.address;
+		for (auto granule = part.address; granule < part.End();) {
+			const auto next =
+			    std::min(part.End(), Common::AlignDown(granule, UseGranule) + UseGranule);
+			if (buffer.use_times[(granule >> UseGranuleBits) - base] >= m_release_clock ||
+			    m_memory_tracker.IsRegionGpuModified(granule, next - granule)) {
+				flush(begin, granule);
+				begin = next;
+			}
+			granule = next;
+		}
+		flush(begin, part.End());
+	}
+	if (bytes != buffer.Size() && (bytes < ReleaseMinTotal || bytes < buffer.Size() / 8)) {
+		return unwatch();
+	}
+	std::vector<BufferId> kept;
+	const auto            keep = [&](uint64_t begin, uint64_t stop) {
+		if (begin >= stop) {
+			return true;
+		}
+		const auto id = m_slot_buffers.insert(
+		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, begin,
+		    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, stop - begin,
+		    HostAccess::None, MemoryReclaim::Rule::DeviceOrNull);
+		kept.push_back(id);
+		return m_slot_buffers[id].Handle() != nullptr;
+	};
+	auto position = plan.address;
+	bool placed   = true;
+	for (const auto& part: released) {
+		placed   = placed && keep(position, part.address);
+		position = part.End();
+	}
+	placed = placed && keep(position, end);
+	// Insertions do not move the slots of a SlotVector.
+	auto& old = m_slot_buffers[plan.id];
+	if (!placed) {
+		for (const auto id: kept) {
+			m_slot_buffers.erase(id);
+		}
+		if (!IsBdaWatched(old)) {
+			WriteBdaEntries(old);
+		}
+		return 0;
+	}
+	for (const auto id: kept) {
+		auto&      part  = m_slot_buffers[id];
+		const auto first = (part.CpuAddress() >> UseGranuleBits) - base;
+		const auto count = ((part.CpuAddress() + part.Size() - 1) >> UseGranuleBits) - base + 1 - first;
+		part.use_times.assign(old.use_times.begin() + static_cast<ptrdiff_t>(first),
+		                      old.use_times.begin() + static_cast<ptrdiff_t>(first + count));
+		part.bda_ever     = old.bda_ever;
+		part.bda_use      = old.bda_use;
+		part.bda_use_tick = old.bda_use_tick;
+		part.CopyFrom(m_scheduler.Current(), old, part.CpuAddress() - plan.address, 0, part.Size());
+		SetVulkanObjectNameF(m_graphics.device, part.Handle(),
+		                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", part.CpuAddress(),
+		                     part.Size());
+	}
+	DeleteBuffer(plan.id);
+	for (const auto& part: released) {
+		// As the collector retires a clean buffer: intervals left here were published.
+		m_gpu_modified_ranges.Subtract(part.address, part.size);
+		m_memory_tracker.MarkRegionAsCpuModified(part.address, part.size);
+	}
+	for (const auto id: kept) {
+		// The contents arrive by GPU copies recorded now.
+		NoteOpenWrite(m_slot_buffers[id], id);
+		Register(id);
+		// Reports still on their way come from the watched entries of the old buffer: those
+		// accesses were made (NoteBdaAccess).
+		m_slot_buffers[id].registered_watched = true;
+	}
+	return bytes;
+}
+
+void BufferCache::ReleaseUnusedParts() {
+	const auto tick = m_gc_tick;
+	if (m_release_plans.empty()) {
+		if (m_total_used_memory >= m_trigger_gc_memory &&
+		    tick >= m_release_end + (m_over_limit ? ReleaseOverRestTicks : ReleaseRestTicks)) {
+			PlanRelease(tick);
+			m_release_end = tick;
+		}
+		return;
+	}
+	DrainPublished();
+	const bool written = WriteBackReleasedParts();
+	if (!written) {
+		m_release_written = tick;
+	}
+	const auto age = tick - m_release_start;
+	if (age < (m_over_limit ? ReleaseOverWatchTicks : ReleaseWatchTicks) ||
+	    (tick - m_release_written < ReleasePublishTicks && age < ReleaseMaxTicks)) {
+		return;
+	}
+	uint64_t bytes = 0;
+	size_t   count = 0;
+	for (const auto& plan: m_release_plans) {
+		const auto released = ReleaseParts(plan);
+		bytes += released;
+		count += released != 0 ? 1 : 0;
+	}
+	if (bytes != 0) {
+		m_release_bytes += bytes;
+		m_release_buffers += count;
+		LOGF("BufferCache: released %" PRIu64 " MiB unused for a while from %zu of %zu buffers"
+		     " (%" PRIu64 " MiB so far)\n",
+		     bytes >> 20u, count, m_release_plans.size(), m_release_bytes >> 20u);
+	}
+	m_release_plans.clear();
+	m_release_end = tick;
 }
 
 void BufferCache::NoteOpenWrite(Buffer& buffer, BufferId id) {

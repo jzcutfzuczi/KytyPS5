@@ -140,6 +140,7 @@ void FaultManager::ProcessFaultBuffer() {
 				// A watched resident page (BufferCache::BdaWatchBit): the access was made.
 				continue;
 			}
+			m_buffer_cache.NoteLostBdaAccess(address);
 			// The access that faulted is lost for its dispatch; streaming then touches the
 			// pages after it. Caching the rest of the page's 16 MiB block (the mapped part)
 			// keeps the following accesses from faulting one page at a time.

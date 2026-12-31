@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
 #include "common/alignment.h"
+#include "common/diagnosticReport.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/diagnosticMarker.h"
@@ -1096,6 +1097,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			binding = {};
 			continue;
 		}
+		// A compute pass may run once and keep what it read: Saros builds its light grid from a table
+		// of light volumes, so none of them is left out because recent runs did not select it.
+		const bool volume = program.stage == ShaderType::Compute &&
+		                    resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim3D;
+		if (volume && !m_demoted_images.empty()) {
+			m_demoted_images[i] = 0;
+		}
 		if (!m_demoted_images.empty() && m_demoted_images[i] != 0) {
 			// Keeps the memo fields: the binding resolves through them once it binds again.
 			binding.image_id   = {};
@@ -1109,7 +1117,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		// A table keeps listing the placements a transient target left. Such a T# would read the
 		// images written there since; creating an image for each fills the device memory.
 		const bool skips =
-		    skip_overwritten && !resource.written && !resource.atomic && IsTableCandidate(resource);
+		    skip_overwritten && !volume && !resource.written && !resource.atomic &&
+		    IsTableCandidate(resource);
 		if (skips) {
 			const auto known = m_table_texture_ranges.find(key);
 			if (known != m_table_texture_ranges.end() && texture_cache.Overwritten(known->second) &&
@@ -1161,6 +1170,28 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 	if (skipped != 0) {
 		OverwrittenCandidates::Count().fetch_add(skipped, std::memory_order_relaxed);
+	}
+	if (Common::DiagnosticReport::Enabled() && program.stage == ShaderType::Compute) {
+		uint32_t listed = 0, missing = 0;
+		for (uint32_t i = 0; i < image_count; i++) {
+			const auto& resource = program.info.images[i];
+			if (resource.dimension != ShaderRecompiler::Decoder::ImageDimension::Dim3D ||
+			    resource.written || resource.atomic) {
+				continue;
+			}
+			if (resource.heap) {
+				// Resolved between frames: this run may read null.
+				listed++;
+				missing++;
+			} else if (!DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]).IsNull()) {
+				listed++;
+				missing += prepared.images[i].image_id ? 0u : 1u;
+			}
+		}
+		// The grids read at least four volumes per light.
+		if (listed >= 8 || (missing != 0 && !snapshot.bindless_uses.empty())) {
+			Common::DiagnosticReport::Report::Get().Volumes(listed, missing);
+		}
 	}
 	prepared.bindless_heaps.clear();
 	prepared.bindless_srt.clear();
@@ -1592,6 +1623,10 @@ void RenderExecutor::FillBindlessHeap(uint32_t heap) {
 			    slot.serial != entry.serial) {
 				continue;
 			}
+			if (!slot.Reachable()) {
+				// Nothing refreshed it while no key named it.
+				m_context.GetTextureCache().UpdateImage(entry.image);
+			}
 			translation.Translate(found.region + record * key.layer_count + entry.layer, entry.slot);
 			filled = true;
 		}
@@ -1646,7 +1681,7 @@ void RenderExecutor::ResolveBindlessImages(CommandBuffer& buffer) {
 	// (streamed-in texture data) are picked up here, once per frame.
 	for (uint32_t slot = BindlessTranslation::PlaceholderSlot + 1u; slot < translation.SlotCount();
 	     ++slot) {
-		if (translation.GetSlot(slot).InUse()) {
+		if (translation.GetSlot(slot).Reachable()) {
 			cache.UpdateImage(translation.GetSlot(slot).image);
 		}
 	}
@@ -1663,7 +1698,7 @@ void RenderExecutor::ResolveBindlessImages(CommandBuffer& buffer) {
 		// Shaders of the next frame sample these images before anything touches them.
 		for (uint32_t slot = BindlessTranslation::PlaceholderSlot + 1u;
 		     slot < translation.SlotCount(); ++slot) {
-			if (translation.GetSlot(slot).InUse()) {
+			if (translation.GetSlot(slot).Reachable()) {
 				if (auto* image = cache.m_slot_images.try_get(translation.GetSlot(slot).image)) {
 					image->bindless_tick = cache.m_gc_tick;
 				}

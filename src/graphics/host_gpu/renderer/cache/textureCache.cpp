@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cinttypes>
 #include <cstring>
@@ -324,6 +325,7 @@ void TextureCache::RegisterImage(ImageId id) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
 	image.registered = true;
+	image.registered_frame = m_gc_tick;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	m_resolve_cache.Invalidate();
 	m_total_used_memory += image.AccountedSize();
@@ -719,6 +721,12 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 		InheritImageDownload(destination_id, source_id);
+		// It holds what that image's last write left: as new as that image, not older than the
+		// targets the memory held before. (With color metadata, InheritColorMetadata decides.)
+		if (!destination.info.HasMetadata()) {
+			destination.native_write_sequence =
+			    std::max(destination.native_write_sequence, source.native_write_sequence);
+		}
 	}
 	destination.ClearBufferModified();
 }
@@ -739,6 +747,12 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 		InheritImageDownload(destination_id, source_id);
+		// It holds what that image's last write left: as new as that image, not older than the
+		// targets the memory held before. (With color metadata, InheritColorMetadata decides.)
+		if (!destination.info.HasMetadata()) {
+			destination.native_write_sequence =
+			    std::max(destination.native_write_sequence, source.native_write_sequence);
+		}
 	}
 }
 
@@ -933,6 +947,7 @@ bool Publish(TextureCache& cache, Image& image) {
 		    cache.DownloadImage(image, *buffer, offset, image.info.data.size,
 		                        image.info.resources.levels);
 	    });
+	cache.NoteNewerMemory(image);
 	image.ClearGpuModified();
 	image.MarkBufferModified();
 	return true;
@@ -1314,6 +1329,26 @@ uint64_t TextureCache::LastUsedFrame(const Image& image) const noexcept {
 
 uint64_t TextureCache::FramesUnused(const Image& image) const noexcept {
 	return m_gc_tick - std::min(m_gc_tick, LastUsedFrame(image));
+}
+
+bool TextureCache::KeepsGpuResult(const Image& image) const noexcept {
+	const auto& info = image.info;
+	if (!image.SafeToDownload() || image.displaced || info.IsDepth()) {
+		return false;
+	}
+	const auto size = image.AccountedSize();
+	if (info.resources.layers >= 6 && info.extent.width == info.extent.height &&
+	    info.extent.depth == 1 && size <= GpuCubeMapLimit) {
+		return true;
+	}
+	// Reflection captures: a stack of compressed squares the title fills layer by layer on the GPU.
+	if (info.IsBlock() && info.resources.layers >= 128 && info.extent.width == info.extent.height &&
+	    size <= GpuVolumeLimit) {
+		return true;
+	}
+	return size <= (info.extent.depth > 1 ? GpuVolumeLimit : GpuTableLimit) &&
+	       m_gc_tick - std::min(m_gc_tick, image.registered_frame) >= GpuResultLifetime &&
+	       FramesUnused(image) < GpuResultIdleFrames;
 }
 
 bool TextureCache::KeepsUnusedGpuContents(ImageId id, Image& image) {
@@ -1829,6 +1864,19 @@ void TextureCache::InitializeImage(ImageId id) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
 		UploadImage(image, *source, source_offset);
+		if (image.info.IsBlock() && image.info.resources.layers >= 6) {
+			// A shader filled the memory of a compressed array through a V# that covers older
+			// targets too: nothing said then whether it wrote theirs, the array read from there
+			// does.
+			ForEachImageInRegion(
+			    image.info.data.address, image.info.data.size, [&](ImageId, Image& older) {
+				    if (older.buffer_covered && !older.depth_id && older.IsGpuModified() &&
+				        !older.info.IsBlock() && !BcAlias::Matches(image.info, older.info)) {
+					    older.buffer_written = true;
+					    older.NoteBufferWrite(image.info.data.address, image.info.data.size);
+				    }
+			    });
+		}
 		if (image.info.IsBlock()) {
 			m_block_pools[image.info.data.address] = image.info.bytes_per_block;
 		}
@@ -1866,6 +1914,21 @@ void TextureCache::NoteWrittenBack(const GuestRange& range, uint64_t tick,
                                    const WrittenBackMetadata& metadata) {
 	ForgetWrittenBack(range.address, range.size, false);
 	m_written_back.insert_or_assign(range.address, WrittenBack {range, tick, layout, metadata});
+}
+
+void TextureCache::NoteNewerMemory(const Image& writer) {
+	// Render targets of an earlier use of the memory can outlive the image that replaced them (a
+	// descriptor left in a resident heap keeps them): written back after it, they put their old
+	// texels over its bytes. Saros moves its reflection captures into memory of old targets when
+	// the array grows, and showed reflections in random colors once the array was read again.
+	const auto& range = writer.info.data;
+	ForEachImageInRegion(range.address, range.size, [&](ImageId, Image& image) {
+		if (&image != &writer && !image.depth_id && image.IsGpuModified() &&
+		    image.native_write_sequence < writer.native_write_sequence) {
+			image.buffer_written = true;
+			image.NoteBufferWrite(range.address, range.size);
+		}
+	});
 }
 
 void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok) {
@@ -2304,7 +2367,103 @@ void TextureCache::RefreshImage(ImageId id) {
 	if (!cpu_dirty) {
 		return;
 	}
+	if (RefreshStoredLayers(image)) {
+		return;
+	}
 	InitializeImage(id);
+}
+
+static bool HashGuestLayers(const ImageInfo& info, std::vector<uint64_t>& hashes) {
+	const uint64_t       layer_size = info.data.size / info.resources.layers;
+	std::vector<uint8_t> bytes(layer_size);
+	hashes.resize(info.resources.layers);
+	for (uint32_t layer = 0; layer < info.resources.layers; layer++) {
+		if (!LibKernel::Memory::TryReadBacking(info.data.address + layer * layer_size, bytes.data(),
+		                                       layer_size)) {
+			hashes.clear();
+			return false;
+		}
+		hashes[layer] = XXH3_64bits(bytes.data(), layer_size);
+	}
+	return true;
+}
+
+void TextureCache::KeepLayersOfStore(Image& image) {
+	// PS5: CPU stores and GPU writes meet in one memory. Saros grows its reflection arrays by
+	// copying the old layers on the GPU while the CPU stores the new ones: a refresh of the whole
+	// array from guest memory replaced the copied layers with what the memory held before.
+	const auto& info = image.info;
+	if (!image.SafeToDownload() || image.buffer_written || image.displaced || image.depth_id ||
+	    image.texture_copy || info.IsDepth() || info.IsVolume() || info.HasMetadata() ||
+	    info.samples != 1 || !info.IsTiled() || info.resources.levels != 1 ||
+	    info.resources.layers < 2 || info.data.size % info.resources.layers != 0 ||
+	    info.tiled_slice_stride != info.data.size / info.resources.layers) {
+		return;
+	}
+	// The store has not landed yet: this is the memory the image was last refreshed over.
+	(void)HashGuestLayers(info, image.kept_layer_hashes);
+}
+
+bool TextureCache::RefreshStoredLayers(Image& image) {
+	const auto before = std::exchange(image.kept_layer_hashes, {});
+	const auto& info  = image.info;
+	if (before.size() != info.resources.layers || !image.IsGpuModified() ||
+	    image.IsBufferModified() || image.buffer_written) {
+		return false;
+	}
+	auto       copies       = info.BufferCopies(0);
+	const auto linear_layout = info.LinearLayout();
+	// Zero for tiled images: the slices of the one level follow each other.
+	const auto slice_stride =
+	    linear_layout.slice_stride != 0 ? linear_layout.slice_stride : linear_layout.mips[0].size;
+	if (copies.size() != 1 || slice_stride == 0 ||
+	    copies[0].imageSubresource.layerCount != info.resources.layers) {
+		return false;
+	}
+	// The pages are watched again: a store from here on marks the image once more.
+	std::vector<uint64_t> now;
+	if (!HashGuestLayers(info, now)) {
+		return false;
+	}
+	std::vector<vk::BufferImageCopy> stored;
+	uint32_t                         stored_layers = 0;
+	for (uint32_t layer = 0; layer < now.size(); layer++) {
+		if (now[layer] == before[layer]) {
+			continue;
+		}
+		stored_layers++;
+		if (!stored.empty() && stored.back().imageSubresource.baseArrayLayer +
+		                               stored.back().imageSubresource.layerCount == layer) {
+			stored.back().imageSubresource.layerCount++;
+			continue;
+		}
+		auto copy                            = copies[0];
+		copy.imageSubresource.baseArrayLayer = layer;
+		copy.imageSubresource.layerCount     = 1;
+		copy.bufferOffset += layer * slice_stride;
+		stored.push_back(copy);
+	}
+	if (!stored.empty()) {
+		const auto [source, source_offset] =
+		    m_buffer_cache.ObtainBufferForImage(info.data.address, info.data.size);
+		if (source == nullptr) {
+			return false;
+		}
+		const auto linear = m_tiler.Detile(source->Handle(), source_offset, info);
+		for (auto& copy: stored) {
+			copy.bufferOffset += linear.offset;
+		}
+		image.Upload(stored, linear.buffer, linear.offset, linear.size);
+		NoteTextureUpload(stored_layers * slice_stride);
+	}
+	image.RefreshComplete();
+	static std::atomic<uint32_t> reported {0};
+	if (reported.fetch_add(1, std::memory_order_relaxed) < 200) {
+		LOGF("TextureCache: guest stores refreshed %u of %u layers of the GPU-written array "
+		     "0x%016" PRIx64 "\n",
+		     stored_layers, info.resources.layers, info.data.address);
+	}
+	return true;
 }
 
 void TextureCache::ResolveMaybeCpuDirty(ImageId id) {
@@ -2758,6 +2917,17 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
 	}
+	// A volume that serves a deeper texture request (ResizesHeldBack) has fewer slices than a view
+	// of the request's slices names: view those it has. Saros reads a froxel volume of 128 slices
+	// this way while one of 96 at the same address is kept.
+	if (desc.type == BindingType::Texture && image.info.IsVolume() &&
+	    desc.view_info.type != vk::ImageViewType::e3D) {
+		const auto depth = std::max(image.info.extent.depth >> desc.view_info.base_level, 1u);
+		auto       view  = desc.view_info;
+		view.base_layer  = std::min(view.base_layer, depth - 1);
+		view.layer_count = std::min(view.layer_count, depth - view.base_layer);
+		return image.FindView(view);
+	}
 	return image.FindView(desc.view_info);
 }
 
@@ -2870,6 +3040,7 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 }
 
 void TextureCache::CommitGpuWrite(Image& image) {
+	image.kept_layer_hashes.clear();
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
@@ -3352,6 +3523,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool held, MemoryReclaim::Rul
 	// The bytes buffer writes produced since the image's last native write are newer than the
 	// image there (Image::buffer_written): only the rest of the image lands in guest memory.
 	const auto kept = image.BufferWrittenRange();
+	NoteNewerMemory(image);
 	// A block-compressed image is written through uncompressed images of its blocks, created from
 	// whatever holds the memory: a buffer with older bytes would bring those back (Saros copies
 	// virtual-texture tiles into 9928x9928 pools; after a collection the face and the weapon showed
@@ -3621,6 +3793,9 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size, bool guest_
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {
+			if (guest_store) {
+				KeepLayersOfStore(owner);
+			}
 			owner.MarkCpuDirty();
 			UntrackImage(id);
 			continue;
@@ -3825,7 +4000,8 @@ void TextureCache::RunGarbageCollector() {
 				break;
 			}
 			auto owner = m_slot_images.try_get(id);
-			if (owner == nullptr || !owner->registered || owner->depth_id) {
+			if (owner == nullptr || !owner->registered || owner->depth_id ||
+			    KeepsGpuResult(*owner)) {
 				continue;
 			}
 			if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {
@@ -3909,7 +4085,8 @@ size_t TextureCache::CollectOverLimit(uint64_t tick, uint64_t limit) {
 			break;
 		}
 		auto* owner = m_slot_images.try_get(id);
-		if (owner == nullptr || !owner->registered || owner->depth_id) {
+		if (owner == nullptr || !owner->registered || owner->depth_id ||
+			    KeepsGpuResult(*owner)) {
 			continue;
 		}
 		if (owner->heap_refs.load(std::memory_order_relaxed) != 0u) {

@@ -187,6 +187,9 @@ public:
 	// interrupted (PrecompileAttempts::Interrupt), not as builds that ended the process, and
 	// builds that have not reached their driver call stop there.
 	void EndPrecompileForExit();
+	// How far the queued builds are.
+	[[nodiscard]] auto PrecompileCounts() { return m_precompile_progress.Get(); }
+
 	enum class PrecompileResult : uint8_t {
 		Done,
 		// The driver cache could not be written.

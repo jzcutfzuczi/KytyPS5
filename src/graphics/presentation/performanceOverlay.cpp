@@ -1,6 +1,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 
 #include "common/debugCounters.h"
+#include "common/diagnosticReport.h"
 #include "common/emulatorConfig.h"
 #include "common/gpuTiming.h"
 #include "common/hostStats.h"
@@ -875,6 +876,9 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 } // namespace
 
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept {
+	if (Common::DiagnosticReport::Enabled()) {
+		Common::DiagnosticReport::Report::Get().Frame(guest_width, guest_height);
+	}
 	if (!Common::DebugCounters::Enabled()) {
 		return;
 	}

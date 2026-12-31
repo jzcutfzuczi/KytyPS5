@@ -1,10 +1,36 @@
 # Changelog
 
-Community build of 2026-12-29, based on the Saros fork
+Community build of 2026-12-31 (v3.1), based on the Saros fork
 [CarRamRod-963/KytyPS5 `saros-v0.1.26`](https://github.com/CarRamRod-963/KytyPS5/releases/tag/saros-v0.1.26).
 Everything new in v0.1.26 is included. This file lists only what this build adds.
 
 Unofficial test build. Please do not report its problems to the KytyPS5 or CarRamRod-963 projects.
+
+## New in v3.1
+
+### Fixed: picture
+
+- **The whole picture suddenly turned glaring red and yellow with glowing dots.** When Saros enlarges its stack of light and reflection images, the GPU copies the old images while the CPU writes the new ones. One CPU write made the emulator reload the whole stack from memory: the copied images were lost and old texture data was shown as light. Now only the images the CPU really wrote are reloaded.
+  Tested by triggering the fault on purpose at the same place: glaring before, clean after. **Not confirmed in a long play session yet.**
+- **Missing lights in fog and air:** with more than 32 lights the emulator bound some light volumes too late, and the 3D light grid was built without them. All of them are now bound at once. Whether this caused the haze some people saw is not proven.
+- **Old image data could overwrite newer data in the same memory** during clean-up. Found in the code, not seen in a real session.
+
+### Video memory
+
+- Unused parts of large game buffers are released instead of keeping whole blocks.
+- Smaller memory blocks: less stays behind after a scene change.
+- Old textures that were never released are now cleaned up.
+
+### Launcher
+
+- **Diagnostic report**, off by default: tick "Write a diagnostic report" in the settings. The emulator then writes `saros-report.txt` next to the program, one line every 10 seconds with fps, hitches and video memory, plus graphics card and settings. No paths, names or game data. Nothing is sent anywhere. Attach it when you report a problem, with a photo or short video and what happened before (loading, death, new area).
+- **Prepare shaders:** builds the known shaders before you play, useful after an emulator or driver update. Play the game once first. Whether it reduces stutter was not measured.
+
+### Speed
+
+About the same as v3 at the one place compared (49 fps v3, 50-51 fps v3.1, standing still, one run of v3 and two of v3.1).
+
+To update from v2 or v3, extract v3.1 over your old folder: settings, saves and shader cache stay. Replace launcher and emulator together.
 
 ## New in v3
 

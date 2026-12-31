@@ -15,6 +15,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/diagnosticReport.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -53,7 +54,8 @@ bool GraphicContext::CreateAllocator() {
 	info.device           = device;
 	info.pVulkanFunctions = &functions;
 	info.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
-	info.preferredLargeHeapBlockSize = MemoryBudget::AllocatorBlockSize;
+	info.preferredLargeHeapBlockSize = MemoryBudget::ChooseAllocatorBlockSize(
+	    physical_device.getProperties().limits.maxMemoryAllocationCount);
 	info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
@@ -428,6 +430,7 @@ void GraphicContext::MonitorMemoryBudget() {
 	if (heaps.device.budget == 0) {
 		return;
 	}
+	Common::DiagnosticReport::Report::Get().Memory(heaps.device.usage, heaps.device.budget);
 	const auto now_ms =
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
 	                              std::chrono::steady_clock::now().time_since_epoch())

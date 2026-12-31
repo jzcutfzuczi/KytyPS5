@@ -23,15 +23,19 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include <QProgressDialog>
+#include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStringList>
 #include <QStyleHints>
+#include <QTimer>
 #include <QVariant>
 #include <QtCore>
 
 #include <cstdint>
+#include <memory>
 
 #include "ui_main_dialog.h"
 
@@ -73,6 +77,7 @@ public:
 	void Update();
 	void FindInterpreter();
 	void Run(const QString& activity);
+	void PrepareShaders();
 
 	[[nodiscard]] const QString& GetInterpreter() const { return m_interpreter; }
 
@@ -153,6 +158,7 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 		        }
 	        });
 	connect(m_ui->widget, &ConfigurationListWidget::Run, this, &MainDialogPrivate::Run);
+	connect(m_ui->prepare_shaders, &QPushButton::clicked, this, &MainDialogPrivate::PrepareShaders);
 	connect(m_ui->check_updates_link, &QLabel::linkActivated, this,
 	        [this](const QString&) { m_update_checker->Check(true); });
 	connect(m_update_checker, &UpdateChecker::CheckingChanged, m_ui->check_updates_link,
@@ -299,6 +305,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	AddFlag(args, !info.game_thread_readbacks, "--no-guest-thread-readbacks");
 	AddFlag(args, !info.game_thread_readbacks, "--no-narrow-readbacks");
 	AddFlag(args, info.skip_overwritten_textures, "--skip-overwritten-textures");
+	AddFlag(args, info.diagnostics, "--diagnostics");
 	AddFlag(args, info.gpu_thread_priority, "--gpu-thread-priority");
 	AddFlag(args, !info.recording_thread, "--no-vulkan-recording-thread");
 	const bool generate = info.pro_enabled && info.frame_generation &&
@@ -516,6 +523,31 @@ void MainDialog::RunInterpreter(QProcess* process, const Configuration& info, bo
 	process->waitForFinished(100);
 }
 
+bool MainDialog::RunPrecompile(QProcess* process, Configuration& info) {
+	// Nothing is drawn: a small window is enough, and the log of the last session is kept.
+	info.screen_resolution  = QStringLiteral("640x360");
+	info.fullscreen_enabled = false;
+	info.renderdoc_enabled  = false;
+	info.perf_overlay_enabled = false;
+	info.printf_direction   = Configuration::LogDirection::Silent;
+	const auto args         = CreateEmulatorArgs(info);
+	if (args.isEmpty()) {
+		return false;
+	}
+	const auto& interpreter = m_p->GetInterpreter();
+	process->setProgram(interpreter);
+	process->setArguments(args + QStringList {"--precompile-only", "--no-splash"});
+	process->setWorkingDirectory(QFileInfo(interpreter).absolutePath());
+	process->setProcessChannelMode(QProcess::MergedChannels);
+#if defined(_WIN32)
+	process->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* created) {
+		created->flags |= static_cast<uint32_t>(CREATE_NO_WINDOW);
+	});
+#endif
+	process->start();
+	return true;
+}
+
 void MainDialog::WriteSettings(QSettings& s) {
 	MainDialogPrivate::WriteSettings(s);
 }
@@ -589,6 +621,131 @@ void MainDialogPrivate::Run(const QString& activity) {
 	Update();
 }
 
+void MainDialogPrivate::PrepareShaders() {
+	QPointer<ConfigurationItem> item = m_ui->widget->GetSelectedItem();
+	if (item == nullptr || item->IsRunning() || m_running_games > 0 ||
+	    m_update_checker->IsInstalling()) {
+		return;
+	}
+	struct State {
+		QByteArray rest;
+		QString    summary;
+		QString    last_line;
+		bool       canceled = false;
+	};
+	const auto title    = tr("Prepare shaders");
+	auto       state    = std::make_shared<State>();
+	auto*      process  = new QProcess(this);
+	auto*      progress = new QProgressDialog(tr("Reading the known shaders..."), tr("Cancel"), 0, 0,
+	                                          m_main_dialog);
+	progress->setWindowTitle(title);
+	// Not modal, as setValue would run the event loop then. The launcher is disabled instead.
+	progress->setWindowModality(Qt::NonModal);
+	m_main_dialog->setEnabled(false);
+	progress->setEnabled(true); // It was disabled with its parent.
+	progress->setMinimumDuration(0);
+	progress->setAutoReset(false);
+	progress->setAutoClose(false);
+
+	item->SetRunning(true);
+	m_running_games++;
+	m_title_sound.SetTitle({});
+
+	const auto finish = [this, process, progress, item] {
+		m_main_dialog->setEnabled(true);
+		progress->hide();
+		progress->deleteLater();
+		process->deleteLater();
+		if (item != nullptr) {
+			item->SetRunning(false);
+		}
+		m_running_games--;
+		Update();
+	};
+	const auto read = [process, progress, state] {
+		state->rest += process->readAll();
+		static const QRegularExpression count(QStringLiteral("^Precompile progress: (\\d+) of (\\d+)"));
+		for (qsizetype end = 0; (end = state->rest.indexOf('\n')) >= 0;) {
+			const auto line = QString::fromUtf8(state->rest.left(end)).trimmed();
+			state->rest.remove(0, end + 1);
+			if (const auto match = count.match(line); match.hasMatch()) {
+				const auto total = match.captured(2).toInt();
+				if (!state->canceled && total > 0) {
+					progress->setMaximum(total);
+					progress->setValue(match.captured(1).toInt());
+					progress->setLabelText(
+					    tr("Building shaders: %1 of %2").arg(match.captured(1), match.captured(2)));
+				}
+			} else if (line.startsWith(QStringLiteral("Precompile done:"))) {
+				state->summary = line;
+			} else if (!line.isEmpty()) {
+				state->last_line = line;
+			}
+		}
+	};
+	connect(process, &QProcess::readyRead, this, read);
+	connect(process, &QProcess::errorOccurred, this,
+	        [this, process, title, finish](QProcess::ProcessError error) {
+		        if (error == QProcess::FailedToStart) {
+			        const auto reason = process->errorString();
+			        finish();
+			        QMessageBox::critical(m_main_dialog, title,
+			                              tr("Can't start the emulator: %1").arg(reason));
+		        }
+	        });
+	connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+	        [this, title, state, read, finish](int code, QProcess::ExitStatus status) {
+		        read();
+		        finish();
+		        if (state->canceled) {
+			        return;
+		        }
+		        static const QRegularExpression counts(QStringLiteral(
+		            "^Precompile done: (\\d+) pipelines already in the driver cache, (\\d+) compiled"));
+		        const auto match = counts.match(state->summary);
+		        if (status != QProcess::NormalExit || code != 0 || !match.hasMatch()) {
+			        QMessageBox::warning(
+			            m_main_dialog, title,
+			            tr("The shaders could not be prepared.\n\n%1").arg(state->last_line));
+			        return;
+		        }
+		        const auto ready = match.captured(1).toInt(), built = match.captured(2).toInt();
+		        if (ready + built == 0) {
+			        QMessageBox::information(
+			            m_main_dialog, title,
+			            tr("The emulator does not know this game's shaders yet. Play the game once, "
+			               "then prepare them here."));
+			        return;
+		        }
+		        QMessageBox::information(m_main_dialog, title,
+		                                 tr("The shaders are ready: %1 newly built, %2 were there "
+		                                    "already.")
+		                                     .arg(built)
+		                                     .arg(ready));
+	        });
+	connect(progress, &QProgressDialog::canceled, process, [process, progress, state] {
+		// The emulator keeps what is built when its window is closed. It may still be starting,
+		// so ask again until it ends.
+		state->canceled = true;
+		progress->setLabelText(tr("Saving what is built..."));
+		progress->setCancelButton(nullptr);
+		progress->setRange(0, 0);
+		progress->show();
+		process->terminate();
+		auto* again = new QTimer(process);
+		connect(again, &QTimer::timeout, process, &QProcess::terminate);
+		again->start(1000);
+	});
+	const auto info = m_ui->widget->CreateConfiguration(*item);
+	if (!m_main_dialog->RunPrecompile(process, *info)) {
+		finish();
+		QMessageBox::critical(m_main_dialog, title, tr("Invalid emulator configuration"));
+		return;
+	}
+	progress->show();
+	Update();
+}
+
 void MainDialogPrivate::Update() {
 	const auto* item = m_ui->widget->GetSelectedItem();
 
@@ -601,6 +758,7 @@ void MainDialogPrivate::Update() {
 	}
 
 	m_ui->widget->SetRunEnabled(run_enabled);
+	m_ui->prepare_shaders->setEnabled(run_enabled && m_running_games == 0);
 	m_update_checker->SetGameRunning(m_running_games > 0);
 	if (m_running_games > 0) {
 		m_controller_preview.SetSuspended(true);

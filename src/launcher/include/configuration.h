@@ -166,6 +166,7 @@ public:
 	bool                   lazy_bda_sync               = true;
 	bool                   game_thread_readbacks       = true;
 	bool                   skip_overwritten_textures   = false;
+	bool                   diagnostics                 = false;
 	bool                   gpu_thread_priority         = false;
 	bool                   recording_thread            = true;
 	bool                   trophy_enabled              = true;
@@ -241,6 +242,7 @@ public:
 		lazy_bda_sync               = other.lazy_bda_sync;
 		game_thread_readbacks       = other.game_thread_readbacks;
 		skip_overwritten_textures   = other.skip_overwritten_textures;
+		diagnostics                 = other.diagnostics;
 		gpu_thread_priority         = other.gpu_thread_priority;
 		recording_thread            = other.recording_thread;
 		trophy_enabled              = other.trophy_enabled;

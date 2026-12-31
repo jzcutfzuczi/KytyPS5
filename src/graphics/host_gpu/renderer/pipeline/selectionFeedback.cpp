@@ -277,12 +277,13 @@ void SelectionFeedback::Decode(PendingFrame& frame) {
 				    "; the table's textures are not skipped for that any more\n",
 				    record.shader, record.root, record.count, frame.frame);
 			}
-			if (entry.demoted && m_selection.Missed(*record.table)) {
+			if (entry.demoted && m_selection.Missed(*record.table, frame.frame)) {
 				LOGF("Selection feedback: shader %016" PRIx64
 				     " selected a candidate of its table %u "
 				     "(%u candidates) it had left unused at frame %" PRIu64
-				     "; every candidate of the table stays bound\n",
-				     record.shader, record.root, record.count, frame.frame);
+				     "; its candidates stay bound for %u unselected frames now\n",
+				     record.shader, record.root, record.count, frame.frame,
+				     record.table->quiet_limit);
 			}
 		}
 	}
@@ -307,12 +308,12 @@ void SelectionFeedback::Report() {
 		const auto session = std::chrono::duration_cast<std::chrono::seconds>(now - m_start_time);
 		LOGF("Selection feedback: null binding %s (%" PRIu64 " s now, %" PRIu64 " of %" PRIu64
 		     " s this session, %" PRIu64 " starts), %.0f table bindings/frame, %.0f of %.0f "
-		     "candidates/frame bound null (%.0f of quiet tables), %zu tables (%zu eager), %" PRIu64
+		     "candidates/frame bound null (%.0f of quiet tables), %zu tables (%zu raised), %" PRIu64
 		     " misses, %" PRIu64 " bindings without feedback, frame lag %" PRIu64 "\n",
 		     m_gate.Active() ? "on" : "off", m_gate.CurrentMs(now_ms) / 1000,
 		     m_gate.TotalMs(now_ms) / 1000, static_cast<uint64_t>(session.count()), m_gate.Starts(),
 		     m_report_binds / frames, m_report_demoted / frames, m_report_bound / frames,
-		     m_report_demoted_tables / frames, m_selection.TableCount(), m_selection.EagerTables(),
+		     m_report_demoted_tables / frames, m_selection.TableCount(), m_selection.RaisedTables(),
 		     m_selection.Misses(), m_report_full, m_frame - m_decoded);
 	}
 	m_report_time   = now;

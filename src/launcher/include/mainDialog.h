@@ -24,6 +24,9 @@ public:
 
 	void RunInterpreter(QProcess* process, const Configuration& info, bool close_terminal);
 
+	// Starts the emulator without the game, to build its known shaders into the driver cache.
+	bool RunPrecompile(QProcess* process, Configuration& info);
+
 	static void WriteSettings(QSettings& s);
 	static void ReadSettings(QSettings& s);
 

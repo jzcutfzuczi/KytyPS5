@@ -142,7 +142,18 @@ void BindlessTranslation::Retranslate(uint32_t entry, uint32_t slot) {
 	if (old != ShaderRecompiler::IR::BindlessPending) {
 		const auto old_slot = old & ShaderRecompiler::IR::BindlessSlotMask;
 		if (old_slot != PlaceholderSlot) {
-			std::erase(m_slots[old_slot].entries, entry);
+			auto& entries = m_slots[old_slot].entries;
+			std::erase(entries, entry);
+			// Draws of this heap no longer reach the slot once none of its entries names it.
+			const auto* region = FindRegion(entry);
+			if (region != nullptr && region->heap != NoHeap) {
+				const auto [first, count, heap] = *region;
+				if (std::ranges::none_of(entries, [first, count](uint32_t other) {
+					    return other >= first && other - first < count;
+				    })) {
+					std::erase(m_heaps[heap].slots, old_slot);
+				}
+			}
 		}
 	}
 	Translate(entry, slot);

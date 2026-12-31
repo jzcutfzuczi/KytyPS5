@@ -383,6 +383,18 @@ private:
 	[[nodiscard]] uint64_t LastUsedFrame(const Image& image) const noexcept;
 	// Asked where a frame-age rule would free an image: whether the image holds or held GPU-written
 	// contents and the hold of unused layouts (m_layout_holds) keeps it a while longer.
+	// Contents the GPU computed once and the title only reads from then on: small cube maps (sky
+	// light, reflections), and volumes and lookup tables that kept their memory for a while (fog,
+	// clouds, sky). A transient target is replaced or displaced long before that. Contents lost on
+	// the way through guest memory stay wrong for the rest of the session (Saros: everything glossy
+	// pink and turquoise, or a scene drowned in fog after a loading screen, during which none of
+	// these images is used), so the collectors leave them alone until they were unused for long.
+	[[nodiscard]] bool KeepsGpuResult(const Image& image) const noexcept;
+	static constexpr uint64_t GpuVolumeLimit      = uint64_t {32} << 20;
+	static constexpr uint64_t GpuTableLimit       = uint64_t {2} << 20;
+	static constexpr uint64_t GpuResultLifetime   = 600;
+	static constexpr uint64_t GpuResultIdleFrames = 14400;
+	static constexpr uint64_t GpuCubeMapLimit = uint64_t {16} << 20;
 	[[nodiscard]] bool KeepsUnusedGpuContents(ImageId id, Image& image);
 	// Once a frame, after the device memory usage was sampled: starts the hold's frame.
 	void UpdateLayoutHolds(uint64_t usage_limit);
@@ -469,6 +481,10 @@ private:
 	// contents go first. Returns `merged`.
 	[[nodiscard]] ImageId       ReplaceOverlappedImage(ImageId cached, ImageId merged);
 	void                        RefreshImage(ImageId id);
+	// A guest store into a layered image the GPU wrote changes the layers it hits; the others
+	// hold GPU results guest memory does not have.
+	void                        KeepLayersOfStore(Image& image);
+	[[nodiscard]] bool          RefreshStoredLayers(Image& image);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void ExpandDccConstantSlice(ImageId id, const ImageDesc& desc, uint64_t metadata_address,
@@ -481,6 +497,8 @@ private:
 	void NoteWrittenBack(const GuestRange& range, uint64_t tick, const WrittenBackLayout& layout,
 	                     const WrittenBackMetadata& metadata);
 	void ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok);
+	// The memory of `writer` took its texels: older images over it are behind the memory there.
+	void NoteNewerMemory(const Image& writer);
 	// Whether `info` is a block-compressed image, or the uncompressed image of the blocks of one.
 	[[nodiscard]] bool IsBlockPool(const ImageInfo& info) const;
 	[[nodiscard]] std::optional<uint64_t> TakeWrittenBack(Image& image);

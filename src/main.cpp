@@ -1,4 +1,5 @@
 #include "common/archive.h"
+#include "common/diagnosticReport.h"
 #include "common/common.h"
 #include "common/file.h"
 #include "common/stringUtils.h"
@@ -292,7 +293,9 @@ static void PrintUsage() {
 	    "  --no-over-limit-collection           Do not free textures at once while device memory\n"
 	    "                                       is above its limit.\n"
 	    "  --skip-overwritten-textures          Create no image for table textures whose memory\n"
-	    "                                       the game has rendered over (less video memory).\n");
+	    "                                       the game has rendered over (less video memory).\n"
+	    "  --diagnostics                        Write saros-report.txt, a small report without\n"
+	    "                                       personal data to attach to a problem report.\n");
 	::printf(
 	    "  --no-selection-feedback             Bind every candidate texture of GPU-selected\n"
 	    "                                       descriptor tables, also the ones the shaders\n"
@@ -519,6 +522,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-over-limit-collection", &ConfigOptions::over_limit_collection, false},
     {"--skip-overwritten-textures", &ConfigOptions::skip_overwritten_textures},
     {"--no-skip-overwritten-textures", &ConfigOptions::skip_overwritten_textures, false},
+    {"--diagnostics", &ConfigOptions::diagnostics},
     {"--gpu-checkpoints", &ConfigOptions::gpu_checkpoints},
     {"--no-gpu-checkpoints", &ConfigOptions::gpu_checkpoints, false},
     {"--lazy-bda-sync", &ConfigOptions::lazy_bda_sync},
@@ -878,6 +882,12 @@ static int Main(int argc, char* argv[]) {
 	if (show_help) {
 		PrintUsage();
 		return 0;
+	}
+
+	if (options.config.diagnostics) {
+		Common::DiagnosticReport::Report::Get().Start(
+		    KYTY_VERSION " " KYTY_GIT_HASH " " __DATE__,
+		    Common::DiagnosticReport::SafeOptions(argc, argv));
 	}
 
 	Run(options);

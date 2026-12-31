@@ -60,6 +60,12 @@ public:
 		std::vector<uint32_t> entries;
 
 		[[nodiscard]] bool InUse() const { return static_cast<bool>(image); }
+		// Whether a key still translates to the slot. A game that overwrites its material records
+		// (Saros streams them) leaves slots no key names behind; they keep their image and view, a
+		// later key may take them again, but they must not keep the image in use: it then ages in
+		// the texture cache like any other, and ValidateBindlessSlots frees the slot once it is
+		// evicted.
+		[[nodiscard]] bool Reachable() const { return InUse() && !entries.empty(); }
 	};
 
 	struct Request {

@@ -106,6 +106,37 @@
         </layout>
        </item>
        <item>
+        <layout class="QHBoxLayout" name="prepareLayout">
+         <item>
+          <widget class="QPushButton" name="prepare_shaders">
+           <property name="toolTip">
+            <string>Builds the shaders of the selected game before you play, so that the game stutters less.
+Useful after an emulator or graphics driver update. Play the game once first: the emulator learns its shaders then.</string>
+           </property>
+           <property name="text">
+            <string>Prepare shaders</string>
+           </property>
+           <property name="autoDefault">
+            <bool>false</bool>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <spacer name="prepareSpacer">
+           <property name="orientation">
+            <enum>Qt::Horizontal</enum>
+           </property>
+           <property name="sizeHint" stdset="0">
+            <size>
+             <width>40</width>
+             <height>20</height>
+            </size>
+           </property>
+          </spacer>
+         </item>
+        </layout>
+       </item>
+       <item>
         <widget class="QCheckBox" name="check_updates_on_startup">
          <property name="text">
           <string>Check for updates on startup</string>

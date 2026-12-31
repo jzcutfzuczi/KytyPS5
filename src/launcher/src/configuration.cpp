@@ -66,6 +66,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(lazy_bda_sync);
 	KYTY_CFG_SET(game_thread_readbacks);
 	KYTY_CFG_SET(skip_overwritten_textures);
+	KYTY_CFG_SET(diagnostics);
 	KYTY_CFG_SET(gpu_thread_priority);
 	KYTY_CFG_SET(recording_thread);
 	KYTY_CFG_SET(trophy_enabled);
@@ -171,6 +172,7 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	// choice stored under the new key turns the readbacks off.
 	KYTY_CFG_GET(game_thread_readbacks);
 	KYTY_CFG_GET(skip_overwritten_textures);
+	KYTY_CFG_GET(diagnostics);
 	KYTY_CFG_GET(gpu_thread_priority);
 	// The recording thread became the default. The box that launchers before that stored as
 	// vulkan_recording_thread held the old default (off) for everyone who never touched it, so

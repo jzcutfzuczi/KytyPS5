@@ -44,6 +44,9 @@ void TestLimit() {
         "unused block memory is not blocks minus allocations");
   Check(UnusedInBlocks({.blocks = GiB, .allocations = 2 * GiB}) == 0,
         "allocations above the blocks do not clamp to zero");
+  Check(Libs::Graphics::MemoryBudget::ChooseAllocatorBlockSize(4096) == 16 * MiB &&
+            Libs::Graphics::MemoryBudget::ChooseAllocatorBlockSize(UINT32_MAX) == 4 * MiB,
+        "the block size does not follow the limit of memory objects");
   Check(AllocatorBlockSize == 16 * MiB && AllocatorBlockSize % (2 * MiB) == 0,
         "the allocator block size is not 16 MiB");
 

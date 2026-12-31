@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/diagnosticReport.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -637,6 +638,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		     static_cast<uint32_t>(driver.driverID), device.driverVersion,
 		     VK_API_VERSION_MAJOR(device.apiVersion), VK_API_VERSION_MINOR(device.apiVersion),
 		     VK_API_VERSION_PATCH(device.apiVersion), device.vendorID, device.deviceID);
+		if (Common::DiagnosticReport::Enabled()) {
+			Common::DiagnosticReport::Report::Get().Device(
+			    std::string(device.deviceName.data()) + ", " + driver.driverName.data() + " " +
+			    driver.driverInfo.data());
+		}
 	}
 
 	const auto subgroup_stages = subgroup_control.requiredSubgroupSizeStages;

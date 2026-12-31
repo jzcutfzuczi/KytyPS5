@@ -80,6 +80,40 @@ public:
 	static constexpr uint64_t BdaProbationTicks = 64;
 	static constexpr uint64_t BdaProbeStride    = 16;
 
+	// Release of unused parts (ReleaseUnusedParts). Overlapping requests join buffers, and a joined
+	// buffer never shrinks: one use anywhere keeps all of it, and what the GPU wrote into it is
+	// only written back at the critical mark. In Saros 1.4 of 4.6 GiB of buffers were used within
+	// 600 ticks, and after half an hour the caches exceeded what the OS lets a 16 GB card hold
+	// while a recorder runs (40 -> 20 fps). From the pressure mark on, parts unused for the idle
+	// time are watched for accesses through the page table, their GPU-written bytes are written
+	// back a little per tick without a wait, and the parts still in use move to buffers of their
+	// own. An access through the page table to a released part is lost for its dispatch, so buffers
+	// ever read that way are left alone below the critical mark.
+	static constexpr uint32_t BdaPinMs           = 600'000;
+	static constexpr uint32_t BdaPinAgainMs      = 3'600'000;
+	static constexpr uint32_t UseGranuleBits     = 18;
+	static constexpr uint64_t UseGranule         = uint64_t {1} << UseGranuleBits;
+	static constexpr uint32_t ReleaseIdleMs      = 30'000; // Below the critical mark.
+	static constexpr uint32_t ReleaseUrgentMs    = 10'000; // From the critical mark on.
+	static constexpr uint64_t ReleaseWatchTicks  = 96;
+	static constexpr uint64_t ReleaseMaxTicks    = 400; // A round that is still writing back ends.
+	static constexpr uint64_t ReleaseRestTicks   = 64;  // Between two rounds.
+	static constexpr uint64_t ReleasePublishTicks = 8;  // Until a write-back is published.
+	static constexpr uint64_t ReleaseMinPart     = uint64_t {1} << 20;
+	static constexpr uint64_t ReleaseMinTotal    = uint64_t {4} << 20;
+	static constexpr uint64_t ReleaseRoundBytes  = uint64_t {512} << 20;
+	static constexpr size_t   ReleaseRoundBuffers = 64;
+	static constexpr uint64_t ReleaseWriteBack   = uint64_t {8} << 20; // Per tick.
+	// Past the usage limit the OS pages memory over the bus and a frame takes 100-300 ms: the
+	// figures above, meant for 30-60 ticks a second, then released 3 GiB only within ~70 s
+	// (Saros after a death at the first boss: 16.5 GiB wanted, 13.5 allowed, 3-13 fps). Rounds
+	// there are larger, start sooner and write back faster.
+	static constexpr uint32_t ReleaseOverIdleMs     = 4'000;
+	static constexpr uint64_t ReleaseOverWatchTicks = 32; // More than BdaWatchTicks.
+	static constexpr uint64_t ReleaseOverRestTicks  = 4;
+	static constexpr uint64_t ReleaseOverRoundBytes = uint64_t {2048} << 20;
+	static constexpr uint64_t ReleaseOverWriteBack  = uint64_t {32} << 20; // Half the ring.
+
 	static constexpr uint64_t PageIndex(uint64_t address) {
 		return (address < LOWER_ADDRESS_SIZE
 		            ? address
@@ -196,6 +230,11 @@ public:
 	// a buffer (the access was lost). With lazy synchronization the page's buffer counts as
 	// read through the page table either way (MarkBdaRead).
 	[[nodiscard]] bool NoteBdaAccess(uint64_t address, uint64_t window_start);
+	// A shader accessed a page through the page table that no buffer held. Shaders come back to
+	// such pages after pauses far longer than the collector's watch (a 5 MiB buffer of Saros every
+	// 24 s: evicted and lost again each time, 250 accesses each), so the collector keeps the
+	// page's granule for BdaPinMs, and for BdaPinAgainMs once it was lost again.
+	void NoteLostBdaAccess(uint64_t address);
 	// A scan found more reported pages than its records hold: the rest stay set in the fault
 	// bitmap for the next scan, and every watched buffer counts as accessed at the next
 	// collection meanwhile.
@@ -309,7 +348,8 @@ private:
 	// Whether the page table entries of the buffer carry BdaWatchBit: the collector considers
 	// it, or no shader is known to read it through the page table (lazy synchronization).
 	[[nodiscard]] bool IsBdaWatched(const Buffer& buffer) const noexcept {
-		return buffer.bda_watch_tick != 0 || (m_bda_lazy && buffer.bda_use != BdaUse::Read);
+		return buffer.bda_watch_tick != 0 || buffer.release_watch ||
+		       (m_bda_lazy && buffer.bda_use != BdaUse::Read);
 	}
 	// Writes the page table entries of a registered buffer (see IsBdaWatched).
 	void WriteBdaEntries(const Buffer& buffer);
@@ -392,6 +432,35 @@ private:
 	std::vector<uint8_t>      m_in_place_scratch;
 	// A GPU write of the buffer is being prepared; NoteCommandBoundary assigns it its tick.
 	void                  NoteOpenWrite(Buffer& buffer, BufferId id);
+
+	// Buffers whose unused parts the collector is releasing (see ReleaseIdleMs).
+	struct ReleasePlan {
+		uint64_t                address = 0;
+		BufferId                id {};
+		std::vector<GuestRange> parts;
+	};
+	std::vector<ReleasePlan> m_release_plans;
+	uint32_t                 m_use_clock = 1; // Milliseconds, read once per collection; not 0.
+	uint32_t                 m_release_clock  = 0;
+	std::map<uint64_t, uint32_t> m_bda_pins; // Granule -> m_use_clock until which it is kept.
+	[[nodiscard]] bool       IsBdaPinned(uint64_t vaddr, uint64_t size) const;
+	const std::chrono::steady_clock::time_point m_start_time = std::chrono::steady_clock::now();
+	uint64_t                 m_release_start  = 0;
+	uint64_t                 m_release_end    = 0;
+	uint64_t                 m_release_written = 0; // When the last write-back was recorded.
+	size_t                   m_release_plan   = 0; // Write-back position: plan, part, offset.
+	size_t                   m_release_part   = 0;
+	uint64_t                 m_release_offset = 0;
+	bool                     m_release_lost   = false; // Page table reports were lost meanwhile.
+	uint64_t                 m_release_bytes   = 0; // Released so far, and what the report says.
+	uint64_t                 m_release_buffers = 0;
+	void                     NoteUse(Buffer& buffer, uint64_t vaddr, uint64_t size) const;
+	void                     ReleaseUnusedParts();
+	void                     PlanRelease(uint64_t tick);
+	// Returns false while the ring or the tick's share holds up the write-back.
+	bool                     WriteBackReleasedParts();
+	bool                     WriteBackPart(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	uint64_t                 ReleaseParts(const ReleasePlan& plan);
 	std::vector<BufferId> m_open_writes;
 
 	// The part of a guest thread's readback that the thread makes itself (RunGuestCopy): it is
@@ -601,6 +670,7 @@ private:
 	bool     m_gc_marks_pinned    = false;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
+	bool     m_over_limit         = false; // Usage is past MemoryBudget::UsageLimit.
 	uint64_t m_gc_tick            = 0;
 	// Collections of a dirty buffer that left GPU-dirty bytes behind and were deferred.
 	uint64_t m_gc_deferred = 0;

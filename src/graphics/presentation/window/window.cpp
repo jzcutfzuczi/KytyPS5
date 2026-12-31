@@ -900,8 +900,18 @@ int WindowPrecompilePipelines() {
 	// About half the host threads: nothing else runs, and each driver compile is mostly serial.
 	const auto threads = std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u);
 	SDL_SetWindowTitle(g_window->window, "Kyty: precompiling pipelines");
+	// Nothing to see in it: the task bar shows its title.
+	SDL_MinimizeWindow(g_window->window);
 	// The window keeps answering messages, so that Windows does not end the process as hung.
-	const auto pump = [shown = std::string {}]() mutable {
+	const auto pump = [shown = std::string {}, reported = std::string {}]() mutable {
+		// The launcher reads this line to show the progress.
+		const auto counts = g_window->render_context->GetPipelineCache().PrecompileCounts();
+		if (auto line = fmt::format("Precompile progress: {} of {}\n", counts.finished, counts.queued);
+		    line != reported) {
+			reported = std::move(line);
+			std::fputs(reported.c_str(), stdout);
+			std::fflush(stdout);
+		}
 		// Nothing is drawn in this window: its title tells how far the builds are.
 		if (Config::ShaderProgressEnabled()) {
 			auto text = Common::ShaderProgress::Text(

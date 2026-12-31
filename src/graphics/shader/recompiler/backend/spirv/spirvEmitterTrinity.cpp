@@ -93,50 +93,83 @@ void DefineBvhStack(EmitterState& s) {
 	const auto entry = s.builder.AllocateId();
 	EmitLabel(s, entry);
 	const auto last = args[1], capacity = args[4];
-	const auto walkback = Binary(s, spv::OpINotEqual, b, Bits(s, last, 3, 29), ConstantU32(s, 0x1fffffff));
-	const auto last4 = s.builder.AllocateId();
-	s.builder.AddFunction(spv::OpCompositeConstruct, vec4, last4, last, last, last, last);
-	const auto found = [&](uint32_t values) {
-		return Unary(s, spv::OpAny, b, Binary(s, spv::OpIEqual, TypeBoolVector(s, 4), values, last4));
-	};
-	const auto initial_valid = Binary(s, spv::OpLogicalOr, b, Unary(s, spv::OpLogicalNot, b, walkback),
-	    Binary(s, spv::OpLogicalOr, b, found(args[2]), found(args[3])));
-	// The eight pushes, unrolled on unpacked fields: every traversal step runs them.
-	const auto field = [&](uint32_t offset, uint32_t count) { return Bits(s, args[0], offset, count); };
-	const auto stack_base = field(15, 14);
-	auto count = field(0, 5), parent = field(5, 5), ring = field(10, 5);
-	auto overflow = ConstantBool(s, false), orphaned = ConstantBool(s, false);
-	auto valid = initial_valid;
-	std::array<uint32_t, 2> skip {ConstantBool(s, false), ConstantBool(s, false)};
 	const auto both = [&](uint32_t x, uint32_t y) { return Binary(s, spv::OpLogicalAnd, b, x, y); };
 	const auto either = [&](uint32_t x, uint32_t y) { return Binary(s, spv::OpLogicalOr, b, x, y); };
 	const auto negate = [&](uint32_t x) { return Unary(s, spv::OpLogicalNot, b, x); };
 	const auto equal = [&](uint32_t x, uint32_t y) { return Binary(s, spv::OpIEqual, b, x, y); };
+	const auto umin = [&](uint32_t x, uint32_t y) { return EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, x, y); };
+	const auto at_least = [&](uint32_t x, uint32_t y) { return Binary(s, spv::OpUGreaterThanEqual, b, x, y); };
+	const auto walkback = Binary(s, spv::OpINotEqual, b, Bits(s, last, 3, 29), ConstantU32(s, 0x1fffffff));
+	std::array<uint32_t, 8> nodes, pushes;
+	// Nodes from 0xfffffff8 on are empty; those below 0xfffffffe among them also drop others.
+	auto marker = ConstantU32(s, 0xffffffff);
+	for (uint32_t index = 0; index < 8; ++index) {
+		nodes[index] = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpCompositeExtract, u, nodes[index], args[2 + index / 4], index % 4);
+		pushes[index] = Binary(s, spv::OpULessThan, b, nodes[index], ConstantU32(s, 0xfffffff8u));
+		marker = umin(marker, EmitAddU32(s, nodes[index], ConstantU32(s, 8)));
+	}
+	const auto pushes_type = s.builder.Type(spv::OpTypeStruct, b, b, b, b, b, b, b, b);
+	const auto make_pushes = [&](const std::array<uint32_t, 8>& values) {
+		const auto id = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpCompositeConstruct, pushes_type, id, values);
+		return id;
+	};
+	// Only a walk back up the tree and those markers need more than the empty test.
+	const auto filtered = EmitValueOrDefaultIfCondition(s,
+	    either(walkback, Binary(s, spv::OpULessThan, b, marker, ConstantU32(s, 6))), pushes_type, make_pushes(pushes), [&] {
+		const auto last4 = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpCompositeConstruct, vec4, last4, last, last, last, last);
+		const auto found = [&](uint32_t values) {
+			return Unary(s, spv::OpAny, b, Binary(s, spv::OpIEqual, TypeBoolVector(s, 4), values, last4));
+		};
+		auto valid = either(negate(walkback), either(found(args[2]), found(args[3])));
+		std::array<uint32_t, 2> skip {ConstantBool(s, false), ConstantBool(s, false)};
+		auto kept = pushes;
+		for (uint32_t index = 8; index-- > 0;) {
+			const uint32_t high = index / 4;
+			const auto node = nodes[index], sentinel = negate(pushes[index]);
+			const auto drops = both(sentinel, negate(skip[high]));
+			skip[0] = either(skip[0], both(drops, equal(Bits(s, node, 1, 1), zero)));
+			if (high != 0) skip[1] = either(skip[1], both(drops, equal(Bits(s, node, 2, 1), zero)));
+			valid = both(valid, negate(both(walkback, equal(node, last))));
+			kept[index] = both(valid, negate(either(sentinel, skip[high])));
+		}
+		return make_pushes(kept);
+	});
+	// The eight pushes: every traversal step runs them.
+	const auto field = [&](uint32_t offset, uint32_t count) { return Bits(s, args[0], offset, count); };
+	const auto stack_base = field(15, 14), old_ring = field(10, 5);
+	const auto wraps = Binary(s, spv::OpULessThan, b, old_ring, capacity);
+	const auto ring_after = [&](uint32_t pushed) {
+		const auto next = EmitAddU32(s, old_ring, pushed);
+		return Select(s, u, both(wraps, at_least(next, capacity)), Binary(s, spv::OpISub, u, next, capacity), next);
+	};
+	auto pushed = zero, first_push = zero;
 	for (uint32_t index = 8; index-- > 0;) {
-		const uint32_t high = index / 4;
-		const auto node = s.builder.AllocateId();
-		s.builder.AddFunction(spv::OpCompositeExtract, u, node, args[2 + high], index % 4);
-		const auto sentinel = Binary(s, spv::OpUGreaterThanEqual, b, node, ConstantU32(s, 0xfffffff8u));
-		const auto marker = both(sentinel, negate(skip[high]));
-		skip[0] = either(skip[0], both(marker, equal(Bits(s, node, 1, 1), zero)));
-		if (high != 0) skip[1] = either(skip[1], both(marker, equal(Bits(s, node, 2, 1), zero)));
-		valid = both(valid, negate(both(walkback, equal(node, last))));
-		const auto push = both(valid, negate(either(sentinel, skip[high])));
+		const auto push = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpCompositeExtract, b, push, filtered, index);
 		EmitIfCondition(s, push, [&] {
 			const auto slot = EmitAddU32(s, stack_base,
-			    Binary(s, spv::OpShiftLeftLogical, u, ring, ConstantU32(s, 5)));
+			    Binary(s, spv::OpShiftLeftLogical, u, ring_after(pushed), ConstantU32(s, 5)));
 			EmitIfCondition(s, EmitMemoryElementInBounds(s, memory, slot), [&] {
-				s.builder.AddFunction(spv::OpStore, EmitMemoryElementPointer(s, memory, slot), node);
+				s.builder.AddFunction(spv::OpStore, EmitMemoryElementPointer(s, memory, slot), nodes[index]);
 			});
 		});
-		overflow = either(overflow, both(push, equal(count, capacity)));
-		orphaned = either(orphaned, both(push, equal(parent, capacity)));
-		const auto step = Select(s, u, push, one, zero);
-		count = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, EmitAddU32(s, count, step), capacity);
-		parent = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(s, EmitAddU32(s, parent, step), capacity);
-		const auto next = EmitAddU32(s, ring, step);
-		ring = Select(s, u, both(push, equal(next, capacity)), zero, next);
+		pushed = EmitAddU32(s, pushed, Select(s, u, push, one, zero));
+		if (index == 7) first_push = pushed;
 	}
+	const auto ring = ring_after(pushed), later_pushes = Binary(s, spv::OpISub, u, pushed, first_push);
+	// A counter stops at the capacity, and a push past it is noted. One that starts above it is
+	// clamped by the first push slot, used or not.
+	const auto advance = [&](uint32_t& counter) {
+		const auto full = both(equal(counter, capacity), equal(first_push, one));
+		const auto sum = EmitAddU32(s, umin(EmitAddU32(s, counter, first_push), capacity), later_pushes);
+		counter = umin(sum, capacity);
+		return either(full, Binary(s, spv::OpUGreaterThan, b, sum, capacity));
+	};
+	auto count = field(0, 5), parent = field(5, 5);
+	const auto overflow = advance(count), orphaned = advance(parent);
 	auto control = SetBits(s, args[0], count, 0, 5);
 	control = SetBits(s, control, parent, 5, 5);
 	control = SetBits(s, control, ring, 10, 5);

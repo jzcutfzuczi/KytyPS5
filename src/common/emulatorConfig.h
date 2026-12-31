@@ -200,6 +200,8 @@ struct ConfigOptions {
 	// over since bind as null instead of keeping an image each (MemoryWriters). Needs the selection
 	// feedback, which shows whether the shaders select such textures.
 	bool                   skip_overwritten_textures       = false;
+	// Write the report a player can attach to a problem (Common::DiagnosticReport).
+	bool                   diagnostics                     = false;
 	bool                   no_shader_simplification        = false;
 	ShaderSimplification   shader_simplification           = ShaderSimplification::Full;
 	// Log the lane width the GPU driver runs each guest shader stage with.

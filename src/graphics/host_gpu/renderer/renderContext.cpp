@@ -12,6 +12,7 @@
 #include "kernel/memory.h"
 #include "libs/errno.h"
 
+#include <numeric>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -428,9 +429,11 @@ void RenderContext::RunGarbageCollector() {
 	}
 	m_graphics.MonitorMemoryBudget();
 	if (Config::SelectionFeedbackEnabled()) {
-		// Candidates bind as null only from the critical mark (where the collectors evict what
-		// shaders may still read) or the usage limit, whichever is lower, until usage is back
-		// below the pressure mark (SelectionFeedback::UpdateMemory).
+		// Candidates bind as null only from halfway between the pressure and the critical mark
+		// (from there on the collectors evict what shaders may still read) or the usage limit,
+		// whichever is lower, until usage is back below the pressure mark
+		// (SelectionFeedback::UpdateMemory). Waiting for the critical mark left no room for the
+		// next area's load.
 		if (const auto heaps = m_graphics.SampleMemoryHeaps(); heaps.device.budget != 0) {
 			const auto now_ms =
 			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -438,7 +441,8 @@ void RenderContext::RunGarbageCollector() {
 			                              .count());
 			m_selection_feedback.UpdateMemory(
 			    heaps.device.usage,
-			    std::min(m_texture_cache.CriticalMark(),
+			    std::min(std::midpoint(m_texture_cache.PressureMark(),
+			                           m_texture_cache.CriticalMark()),
 			             MemoryBudget::UsageLimit(heaps.device.budget)),
 			    m_texture_cache.PressureMark(), now_ms);
 		}

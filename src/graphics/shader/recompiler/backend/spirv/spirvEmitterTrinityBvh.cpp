@@ -204,6 +204,22 @@ struct Bvh8Emitter {
 		const auto clear = Load(f, entered_clear);
 		Store(entered_clear, Select(s, f, Fcmp(spv::OpFOrdLessThan, distance, clear), distance, clear));
 	}
+	// The combinations of a child's four flags (opaque, non-opaque, triangles, procedural) the ray
+	// flags cull, one bit each. A child that is both opaque and non-opaque is empty.
+	uint32_t CulledFlags(uint32_t flags) {
+		const auto all = [&](uint32_t bit) {
+			const auto mask = s.builder.AllocateId();
+			s.builder.AddFunction(spv::OpBitFieldSExtract, TypeI32(s), mask, Unary(s, spv::OpBitcast, TypeI32(s), flags),
+			    C(bit), C(1));
+			return Unary(s, spv::OpBitcast, u, mask);
+		};
+		const auto inverse = [&](uint32_t mask) { return Unary(s, spv::OpNot, u, mask); };
+		const auto force_opaque = all(0), force_nonopaque = all(1);
+		const auto opaque = And(Or(C(0xaaaa), force_opaque), inverse(force_nonopaque));
+		const auto nonopaque = And(Or(C(0xcccc), force_nonopaque), inverse(force_opaque));
+		return Or(Or(Or(And(opaque, all(6)), And(nonopaque, all(7))),
+		    Or(And(C(0xf0f0), all(8)), And(C(0xff00), all(9)))), C(0x8888));
+	}
 	void DefineBoxes();
 	void DefineIntersect();
 };
@@ -233,8 +249,9 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto result_type = s.builder.Type(spv::OpTypeStruct, v4, v4);
 	const auto a = Begin(boxes_function, "trinity_box_slot", result_type,
 	    std::array{w, w, b, b, u, u, f, v3, v3});
+	// a[4]: bit n is set when a child with the flags n is culled (see CulledFlags).
 	const auto first = BvhNode(s, a[0]), full = a[2], compressed = a[3];
-	const auto flags = a[4], descriptor = a[5], extent = a[6];
+	const auto culled = a[4], descriptor = a[5], extent = a[6];
 	const auto org = Unpack3(a[7]), inverse = Unpack3(a[8]);
 	const auto zero = ConstantF32Value(s, 0.0f), infinity = ConstantF32(s, 0x7f800000);
 	const auto format = Choose(compressed, C(0), Choose(full, C(1), C(2)));
@@ -310,9 +327,6 @@ void Bvh8Emitter::DefineBoxes() {
 	const auto heuristic = And(Shr(descriptor, 21), C(3));
 	const auto grow = And(Shr(descriptor, 23), C(255));
 	const auto largest = Eq(heuristic, C(1)), midpoint = Eq(heuristic, C(2));
-	const auto force_opaque = Bit(flags, 0), force_nonopaque = Bit(flags, 1);
-	const auto cull_opaque = Bit(flags, 6), cull_nonopaque = Bit(flags, 7);
-	const auto cull_triangles = Bit(flags, 8), cull_procedural = Bit(flags, 9);
 	Vec3 forward;
 	for (uint32_t axis = 0; axis < 3; ++axis)
 		forward[axis] = Fcmp(spv::OpFOrdGreaterThanEqual, inverse[axis], zero);
@@ -322,7 +336,7 @@ void Bvh8Emitter::DefineBoxes() {
 		const auto hi_bound = Unpack3(Extract(v3, children, child * 2 + 1));
 		const auto child_flags = Extract(u, all_flags, child);
 		Vec3 entries, exits;
-		auto valid = Ne(And(child_flags, C(3)), C(3));
+		auto valid = Eq(And(Binary(s, spv::OpShiftRightLogical, u, culled, child_flags), C(1)), C(0));
 		for (uint32_t axis = 0; axis < 3; ++axis) {
 			valid = Both(valid, Fcmp(spv::OpFOrdLessThanEqual, lo_bound[axis], hi_bound[axis]));
 			const auto lo = Fop(spv::OpFMul, Fop(spv::OpFSub, lo_bound[axis], org[axis]), inverse[axis]);
@@ -337,14 +351,10 @@ void Bvh8Emitter::DefineBoxes() {
 		    Add(exit_bits, grow), C(0x7f800000)));
 		valid = Both(valid, Both(Fcmp(spv::OpFOrdGreaterThanEqual, exit, zero),
 		    Both(Fcmp(spv::OpFOrdLessThan, entry, extent), Fcmp(spv::OpFOrdLessThanEqual, entry, grown))));
-		const auto opaque = Both(Either(Bit(child_flags, 0), force_opaque), Not(force_nonopaque));
-		const auto nonopaque = Both(Either(Bit(child_flags, 1), force_nonopaque), Not(force_opaque));
-		const auto culled = Either(Either(Both(opaque, cull_opaque), Both(nonopaque, cull_nonopaque)),
-		    Either(Both(Bit(child_flags, 2), cull_triangles), Both(Bit(child_flags, 3), cull_procedural)));
-		valid = Both(valid, Not(culled));
-		auto key = Max(entry, zero);
-		key = Select(s, f, largest, Unary(s, spv::OpFNegate, f, Fop(spv::OpFSub, exit, entry)), key);
-		key = Select(s, f, midpoint, Fop(spv::OpFAdd, entry, exit), key);
+		const auto key = EmitValueOrDefaultIfCondition(s, Either(largest, midpoint), f, Max(entry, zero), [&] {
+			return Select(s, f, midpoint, Fop(spv::OpFAdd, entry, exit),
+			    Unary(s, spv::OpFNegate, f, Fop(spv::OpFSub, exit, entry)));
+		});
 		nodes[child] = Choose(valid, Extract(u, all_nodes, child), C(~0u));
 		keys[child] = Raw(Select(s, f, valid, key, infinity));
 	}
@@ -460,11 +470,12 @@ void Bvh8Emitter::DefineIntersect() {
 			for (uint32_t i = 0; i < 3; ++i)
 				inverse[i] = Fop(spv::OpFDiv, ConstantF32Value(s, 1.0f), dir[i]);
 			const auto inverse_dir = Make(v3, inverse);
+			const auto culled = CulledFlags(flags);
 			for (uint32_t slot = 0; slot < 2; ++slot) {
 				const auto hit = EmitValueOrDefaultIfCondition(s, slot == 0 ? available : next_available,
 				    slot_type, miss, [&] {
 					return Call(slot_type, boxes_function, std::array{slot == 0 ? first : next_first,
-					    slot == 0 ? second : next_second, full, compressed, flags, d[1], extent,
+					    slot == 0 ? second : next_second, full, compressed, culled, d[1], extent,
 					    a[5], inverse_dir});
 				});
 				const auto indices = Extract(v4, hit, 0), depths = Extract(v4, hit, 1);
@@ -478,6 +489,31 @@ void Bvh8Emitter::DefineIntersect() {
 			    {4,5}, {6,7}, {4,6}, {5,7}, {5,6}, {0,4}, {1,5}, {1,4}, {2,6}, {3,7}, {3,6}, {2,4}, {3,5}, {3,4}}};
 			const auto unsorted = Make(slot_type, std::array{Make(v4, std::span(dst).first(4)),
 			    Make(v4, std::span(dst).subspan(4, 4))});
+			// Distances are not negative, so their bits sort as integers, and the sign puts triangles
+			// before boxes. The other keys may be negative.
+			const auto heuristic = And(Shr(d[1], 21), C(3));
+			const auto by_distance = Not(Either(Eq(heuristic, C(1)), Eq(heuristic, C(2))));
+			const auto distance_result = EmitValueOrDefaultIfCondition(s, Both(sort, by_distance), slot_type, unsorted, [&] {
+				auto sorted_dst = dst;
+				auto keys = distances;
+				for (uint32_t i = 0; i < 8; ++i) {
+					const auto distance = And(keys[i], C(0x7fffffff));
+					const auto first_kind = Both(tri_first, Binary(s, spv::OpULessThan, b, And(dst[i], C(7)), C(2)));
+					keys[i] = Choose(first_kind, Or(distance, C(0x80000000)), distance);
+				}
+				for (size_t step = 0; step < network.size(); ++step) {
+					const auto [x, y] = network[step];
+					auto swap = Binary(s, spv::OpSGreaterThan, b, keys[x], keys[y]);
+					if (step >= 10) swap = Both(wide, swap);
+					const auto key = keys[x], index = sorted_dst[x];
+					keys[x] = Choose(swap, keys[y], key);
+					keys[y] = Choose(swap, key, keys[y]);
+					sorted_dst[x] = Choose(swap, sorted_dst[y], index);
+					sorted_dst[y] = Choose(swap, index, sorted_dst[y]);
+				}
+				return Make(slot_type, std::array{Make(v4, std::span(sorted_dst).first(4)),
+				    Make(v4, std::span(sorted_dst).subspan(4, 4))});
+			});
 			// One network per order: comparing by distance alone needs no node kinds.
 			const auto network_result = [&](bool by_kind, uint32_t enabled, uint32_t otherwise) {
 			return EmitValueOrDefaultIfCondition(s, enabled, slot_type, otherwise, [&] {
@@ -513,8 +549,8 @@ void Bvh8Emitter::DefineIntersect() {
 				    Make(v4, std::span(sorted_dst).subspan(4, 4))});
 			});
 			};
-			const auto sorted_result = network_result(true, Both(sort, tri_first),
-			    network_result(false, Both(sort, Not(tri_first)), unsorted));
+			const auto sorted_result = network_result(true, Both(Both(sort, Not(by_distance)), tri_first),
+			    network_result(false, Both(Both(sort, Not(by_distance)), Not(tri_first)), distance_result));
 			for (uint32_t slot = 0; slot < 2; ++slot) {
 				const auto indices = Extract(v4, sorted_result, slot);
 				for (uint32_t i = 0; i < 4; ++i) dst[slot * 4 + i] = Extract(u, indices, i);

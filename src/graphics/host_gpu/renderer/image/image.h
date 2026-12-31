@@ -301,6 +301,8 @@ public:
 	// time its guest color metadata was read for a clear code. Native rendering leaves the guest
 	// metadata untouched, so a code read before a later native write describes an older surface.
 	uint64_t         native_write_sequence  = 0;
+	// The frame (collector tick) the image was registered in the texture cache.
+	uint64_t         registered_frame       = 0;
 	uint64_t         metadata_read_sequence = 0;
 	uint64_t         metadata_write_sequence = 0;
 	// The color metadata (DCC or CMASK) a color target binding of this image named last: the image
@@ -322,6 +324,9 @@ public:
 	// A written storage V# covered the image since its last native write: buffers over its memory
 	// may hold newer bytes, though nothing says which (TextureCache::PrepareGpuBufferWrite).
 	bool       buffer_covered = false;
+	// Hashes of the guest bytes of each layer, taken when a guest store hit the GPU-written array
+	// (TextureCache::KeepLayersOfStore): the next refresh uploads only the layers stored to.
+	std::vector<uint64_t> kept_layer_hashes;
 
 private:
 	friend struct ImageTestAccess;

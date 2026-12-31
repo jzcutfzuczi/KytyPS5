@@ -133,12 +133,13 @@ void TestBindsNullGateSplit() {
   Check(!CandidateSelection::BindsNull(idle, c, true, false) &&
             !CandidateSelection::BindsNull(idle, c, true, true),
         "a written quiet table binds null");
-  Check(f.selection.Missed(idle) &&
+  Check(f.selection.Missed(idle, f.frame) &&
             !CandidateSelection::BindsNull(idle, c, false, false),
-        "an eager quiet table binds null");
+        "a table binds null right after a miss raised its limit");
 }
 
-void TestMissMakesTableEager() {
+void TestMissRaisesLimit() {
+  constexpr uint32_t Factor = CandidateSelection::MissFactor;
   Fixture f;
   auto &table = f.selection.FindTable(4, f.frame);
   auto &a = CandidateSelection::FindCandidate(table, 10, f.frame);
@@ -146,16 +147,35 @@ void TestMissMakesTableEager() {
   for (uint32_t i = 0; i < Quiet; i++)
     f.Frame(table, a, b, 1u);
   Check(CandidateSelection::Demotes(table, b, false), "setup: b not demoted");
-  Check(f.selection.Missed(table),
-        "the first miss did not turn the table eager");
-  Check(!f.selection.Missed(table), "a second miss reported a new eager table");
-  Check(f.selection.EagerTables() == 1 && f.selection.Misses() == 2,
+  Check(f.selection.Missed(table, f.frame),
+        "the first miss did not raise the limit");
+  Check(!f.selection.Missed(table, f.frame + 1) &&
+            table.quiet_limit == Quiet * Factor,
+        "a miss of the same event raised the limit again");
+  Check(f.selection.RaisedTables() == 1 && f.selection.Misses() == 2,
         "miss counters");
-  for (uint32_t i = 0; i < 4 * Quiet; i++)
-    f.Frame(table, a, b, 0u);
-  Check(!CandidateSelection::Demotes(table, b, false) &&
+  Check(!CandidateSelection::Demotes(table, b, false),
+        "the missed candidate stays demoted");
+  f.Frame(table, a, b, 3u);
+  for (uint32_t i = 0; i + 1 < Quiet * Factor; i++)
+    f.Frame(table, a, b, 1u);
+  Check(!CandidateSelection::Demotes(table, b, false),
+        "a candidate is demoted before the raised limit");
+  f.Frame(table, a, b, 1u);
+  Check(CandidateSelection::Demotes(table, b, false) &&
             !CandidateSelection::Demotes(table, a, false),
-        "an eager table demotes again");
+        "a table with a miss never demotes again");
+  for (int i = 0; i < 4; i++) {
+    f.frame += CandidateSelection::MissSettleFrames;
+    f.selection.Missed(table, f.frame);
+  }
+  Check(table.quiet_limit == CandidateSelection::MaxQuietFrames &&
+            f.selection.RaisedTables() == 1,
+        "the limit passes its maximum");
+  for (uint32_t i = 0; i < 2 * CandidateSelection::MaxQuietFrames; i++)
+    f.Frame(table, a, b, 1u);
+  Check(CandidateSelection::Demotes(table, b, false),
+        "a table at the largest limit never demotes");
 }
 
 void TestForget() {
@@ -295,7 +315,7 @@ int main() {
   TestUnobservedFramesDoNotCount();
   TestIdleTable();
   TestBindsNullGateSplit();
-  TestMissMakesTableEager();
+  TestMissRaisesLimit();
   TestForget();
   TestNullingGateMarks();
   TestNullingGateMinimumTime();

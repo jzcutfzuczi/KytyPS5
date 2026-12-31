@@ -651,6 +651,15 @@ struct TextureCacheTestAccess {
     cache.m_over_limit_write_back_bytes = bytes;
   }
 
+  // A resident heap descriptor keeps the image without looking it up.
+  static void TouchFromHeap(TextureCache &cache, ImageId id) {
+    std::scoped_lock lock{cache.m_lock};
+    if (auto *image = cache.m_slot_images.try_get(id);
+        image != nullptr && image->registered) {
+      cache.TouchImage(*image);
+    }
+  }
+
   static void MarkDisplaced(TextureCache &cache, ImageId id) {
     std::scoped_lock lock{cache.m_lock};
     cache.MarkDisplaced(id);
@@ -17847,6 +17856,253 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A block-compressed array the GPU copies into memory older render targets
+  // still cover (Saros moves its 256-layer reflection captures when the array
+  // grows): what the title wrote last must survive the collection of the older
+  // images and of the array, whatever way it was copied.
+  void CheckArrayOverRetiredTargets() {
+    constexpr const char *name = "ArrayOverRetiredTargets";
+    constexpr uintptr_t base = 0x000000020e000000ull;
+    constexpr uint64_t allocation_size = 0x1000000;
+    constexpr uint32_t layers = 8;
+    constexpr uint64_t layer_size = 0x2000;
+    constexpr uint64_t array_size = layers * layer_size;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "fixed mapping failed");
+    std::memset(mapped, 0x5a, allocation_size);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    uint32_t failures = 0;
+    {
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      auto &buffers = context.GetBufferCache();
+      TextureCacheTestAccess::SetLayoutHoldCap(cache, 0);
+      const auto paint = [&](ImageId id, uint32_t layer, uint32_t value) {
+        vk::ClearValue clear{};
+        clear.color.uint32 = std::array{value, value, value, value};
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, layer, 1}, clear);
+      };
+      const auto layer_value = [](uint32_t layer) {
+        return 0x01000000u | (layer * 0x010101u);
+      };
+      struct Placement {
+        const char *name;
+        int64_t offset;
+        uint32_t height;  // rows of 0x100 bytes
+      };
+      constexpr Placement placements[] = {
+          {"at the start", 0, 256},
+          {"inside", 0x4000, 64},
+          {"over the end", 0xc000, 128},
+          {"from before", -0x4000, 128},
+      };
+      constexpr const char *methods[] = {
+          "raw array", "raw layers", "copied from guest memory",
+          "copied from GPU memory", "shader buffer"};
+      uint32_t scenario = 0;
+      for (uint32_t method = 0; method < std::size(methods); method++) {
+        for (const auto &placement : placements) {
+          for (const bool collect_buffers : {false, true}) {
+          for (const bool target_last : {false, true}) {
+          const uint64_t address = base + 0x10000 + 0x4000 + scenario * 0x18000;
+          const uint64_t source = base + allocation_size - 2 * array_size;
+          scenario++;
+          auto target = MakeLinearDesc(
+              address + placement.offset, uint64_t{placement.height} * 0x100,
+              vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt,
+              Prospero::ImageType::kColor2D, {32, placement.height, 1}, 1, 8, 1);
+          target.type = BindingType::Storage;
+          target.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+          const auto target_id = cache.FindImage(target);
+          (void)cache.FindTexture(target_id, target);
+          paint(target_id, 0, 0xeeeeeeeeu);
+          cache.MarkGpuWritten(target_id);
+          for (uint32_t i = 0; i < 40; i++) {
+            scheduler.Finish();
+          }
+          auto array = MakeLinearDesc(address, 0, vk::Format::eBc6HUfloatBlock,
+                                      Prospero::BufferFormat::kBc6UFloat,
+                                      Prospero::ImageType::kColor2D,
+                                      {64, 128, 1}, layers, 16, 1);  // not square: collected
+          array.info.tile_mode = Prospero::TileMode::kStandard4KB;
+          array.info.UpdateSize();
+          Require(name, "array layout", array.info.data.size == array_size,
+                  "unexpected array size");
+          const auto raw = [&](uint32_t first, uint32_t count) {
+            auto desc = MakeLinearDesc(
+                address + first * layer_size, 0, vk::Format::eR32G32B32A32Uint,
+                Prospero::BufferFormat::k32_32_32_32UInt,
+                Prospero::ImageType::kColor2D, {16, 32, 1}, count, 16, 1);
+            desc.type = BindingType::Storage;
+            desc.info.tile_mode = array.info.tile_mode;
+            desc.info.UpdateSize();
+            desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+            return desc;
+          };
+          if (method == 0) {
+            auto desc = raw(0, layers);
+            const auto id = cache.FindImage(desc);
+            (void)cache.FindTexture(id, desc);
+            for (uint32_t layer = 0; layer < layers; layer++) {
+              paint(id, layer, layer_value(layer));
+            }
+          } else if (method == 1) {
+            for (uint32_t layer = 0; layer < layers; layer++) {
+              auto desc = raw(layer, 1);
+              const auto id = cache.FindImage(desc);
+              (void)cache.FindTexture(id, desc);
+              paint(id, 0, layer_value(layer));
+            }
+          } else if (method == 4) {
+            cache.PrepareGpuBufferWrite(address, array_size);
+            auto [buffer, offset] =
+                buffers.ObtainBuffer(address, array_size, true, false);
+            for (uint32_t layer = 0; layer < layers; layer++) {
+              buffer->Fill(offset + layer * layer_size, layer_size,
+                           layer_value(layer));
+            }
+          } else {
+            for (uint32_t layer = 0; layer < layers; layer++) {
+              if (method == 3) {
+                buffers.FillBuffer(source + layer * layer_size, layer_size,
+                                   layer_value(layer), false);
+              } else {
+                auto *words = reinterpret_cast<uint32_t *>(
+                    source + array_size + layer * layer_size);
+                std::fill_n(words, layer_size / 4, layer_value(layer));
+              }
+            }
+            for (uint32_t layer = 0; layer < layers; layer++) {
+              buffers.CopyBuffer(
+                  address + layer * layer_size,
+                  source + (method == 3 ? 0 : array_size) + layer * layer_size,
+                  layer_size, false, false);
+            }
+          }
+          const auto check = [&](const char *when) {
+            const auto id = cache.FindImage(array);
+            (void)cache.FindTexture(id, array);
+            std::string wrong;
+            for (uint32_t layer = 0; layer < layers; layer++) {
+              const auto texel =
+                  ReadCachedTexel(name, context, id, {}, {4, 4, 1}, layer);
+              const auto last =
+                  ReadCachedTexel(name, context, id, {60, 124, 0}, {4, 4, 1}, layer);
+              if (texel[0] != layer_value(layer) || last[0] != layer_value(layer)) {
+                char text[48];
+                std::snprintf(text, sizeof(text), " %u:%08x/%08x", layer, texel[0], last[0]);
+                wrong += text;
+              }
+            }
+            if (!wrong.empty()) {
+              failures++;
+              std::printf("[gpu]     %s: %s, target %s, buffers %s, %s: wrong layers%s\n",
+                          name, methods[method], placement.name,
+                          collect_buffers ? "collected" : "kept",
+                          target_last ? "loaded again after the target went" : when,
+                          wrong.c_str());
+            }
+            return id;
+          };
+          auto id = check("after the copy");
+          // Either the older image goes first, or a descriptor left in a
+          // resident heap keeps it past the array.
+          const auto collect_target = [&](bool use_array) {
+            const auto previous =
+                TextureCacheTestAccess::SetPressureMark(cache, 0);
+            TextureCacheTestAccess::SkipFrames(cache, 100);
+            if (use_array) {
+              (void)cache.FindImage(array);
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+              cache.RunGarbageCollector();
+              scheduler.Finish();
+            }
+            (void)TextureCacheTestAccess::SetPressureMark(cache, previous);
+          };
+          if (!target_last) {
+            collect_target(true);
+            id = check("after the collection");
+          }
+          if (collect_buffers) {
+            buffers.ReadMemory(address, array_size);
+            BufferCacheTestAccess::SetGarbageCollectionThresholds(buffers, 0, 0);
+            for (uint32_t i = 0; i < 400; i++) {
+              buffers.RunGarbageCollector();
+              if (i % 40 == 0) scheduler.Finish();
+            }
+            BufferCacheTestAccess::SetGarbageCollectionThresholds(
+                buffers, UINT64_MAX, UINT64_MAX);
+          }
+          scheduler.Finish();
+          // The collector retires the array too, writing it back if need be.
+          const auto before = TextureCacheTestAccess::SetPressureMark(cache, 0);
+          TextureCacheTestAccess::SkipFrames(cache, 100);
+          if (target_last) {
+            TextureCacheTestAccess::TouchFromHeap(cache, target_id);
+          }
+          for (uint32_t i = 0;
+               i < 40 && TextureCacheTestAccess::Contains(cache, id); i++) {
+            cache.RunGarbageCollector();
+            scheduler.Finish();
+          }
+          (void)TextureCacheTestAccess::SetPressureMark(cache, before);
+          Require(name, "array collected",
+                  !TextureCacheTestAccess::Contains(cache, id),
+                  "the collector kept the unused array");
+          if (target_last) {
+            collect_target(false);
+          }
+          (void)check("loaded again");
+          for (const auto old : TextureCacheTestAccess::FindImages(
+                   cache, address - 0x4000, array_size + 0x8000)) {
+            if (TextureCacheTestAccess::Contains(cache, old)) {
+              TextureCacheTestAccess::FreeImage(cache, old);
+            }
+          }
+          scheduler.Finish();
+          }
+          }
+        }
+      }
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "fixed mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "direct-memory release failed");
+    Require(name, "copied array kept", failures == 0,
+            "an older image over the memory replaced what was copied there");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A title may alternate between placements of its transient frame
   // resources in one heap (Saros switches between two every few to a few
   // hundred frames). Images that hold or held GPU-written contents outlive the
@@ -22307,6 +22563,21 @@ public:
                   texel(chain_id, 39) == painted_texel,
               "requests alternating between two depths kept re-creating the "
               "volume or lost its contents");
+      // A shader that reads the deeper volume as 2D slices (Saros' froxel
+      // volumes of 96 and 128 slices at one address) views the slices the
+      // shallower volume has.
+      auto deep_slices = slot_texture(30, 48);
+      deep_slices.view_info.type = vk::ImageViewType::e2DArray;
+      deep_slices.view_info.layer_count = 48;
+      auto last_slice = deep_slices;
+      last_slice.view_info.type = vk::ImageViewType::e2D;
+      last_slice.view_info.base_layer = 47;
+      last_slice.view_info.layer_count = 1;
+      Require(name, "slices of a deeper request served by a shallower volume",
+              texture_cache.FindImage(deep_slices) == chain_id &&
+                  texture_cache.FindTexture(chain_id, deep_slices) &&
+                  texture_cache.FindTexture(chain_id, last_slice),
+              "the slices of the deeper request have no view");
       // A storage request is never held back: the shallower volume cannot
       // take the writes past its last slice. The deeper storage request takes
       // the volume over although the chain is past ResizeChainLimit.
@@ -23490,7 +23761,7 @@ public:
               last.bound[1] && last.root_row < rows &&
                   last.bound[last.root_row] &&
                   dropped == rows - (last.root_row == 1 ? 1u : 2u) &&
-                  feedback.Selection().EagerTables() == 0,
+                  feedback.Selection().RaisedTables() == 0,
               "quiet candidates stayed bound or the selected one was dropped");
 
       // (a1) Memory is no longer short: once usage held below the off mark
@@ -23514,7 +23785,7 @@ public:
                                                        100 + back,
                                                        100 + back} &&
                   feedback.Selection().Misses() == 0 &&
-                  feedback.Selection().EagerTables() == 0,
+                  feedback.Selection().RaisedTables() == 0,
               "a candidate bound as null before stayed null or read zeros "
               "after the gate closed");
       // Memory turns short again: the candidates still unselected are dropped
@@ -23541,7 +23812,7 @@ public:
         all_bound &= last.bound[row];
       Require(name, "a selected null candidate is detected and served",
               five_dropped && served && all_bound &&
-                  feedback.Selection().EagerTables() == 1 &&
+                  feedback.Selection().RaisedTables() == 1 &&
                   feedback.Selection().Misses() >= 1,
               "the miss was not detected, the table did not bind all "
               "candidates, or row 5 was not served");
@@ -83114,6 +83385,11 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckSelectionFeedback();
     vulkan.CheckOverwrittenTableTextures();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--retired-targets-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckArrayOverRetiredTargets();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--bindless-slot-reuse-only") == 0) {

@@ -128,6 +128,12 @@ public:
 	// open (marked by a command still being prepared; BufferCache::NoteCommandBoundary).
 	uint64_t gpu_write_tick = 0;
 	bool     gpu_write_open = false;
+	// When each BufferCache::UseGranule of guest memory the buffer covers was used last
+	// (BufferCache::m_use_clock), whether shaders ever read it through the page table, and whether
+	// the collector watches its entries to release unused parts (BufferCache::ReleaseUnusedParts).
+	std::vector<uint32_t> use_times;
+	bool                  bda_ever      = false;
+	bool                  release_watch = false;
 
 private:
 	// Copies the `size` bytes of one 16-byte word of the mapping for ReadMapped.

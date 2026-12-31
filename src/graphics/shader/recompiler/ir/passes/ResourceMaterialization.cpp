@@ -257,6 +257,11 @@ constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 // candidate array and recompile whenever the table's contents change (Ghost of Yotei streams
 // hundreds of entries), so the renderer resolves the keys the GPU asks for instead.
 constexpr size_t BindlessTableKeys = 32u;
+// A pending bindless key samples null until the renderer resolves it between frames. A pass that
+// runs once keeps that result: Saros computes its 128x128x64 light grid from a list of light
+// volumes when an area loads, and with more than 32 of them the grid stayed wrong until the next
+// load. Tables of volumes are enumerated up to this many keys.
+constexpr size_t BindlessVolumeKeys = 256u;
 
 // The reasons a MaterializeResources call on this thread gave up, joined into the one line it
 // reports when it fails (a reason recorded on a path that still succeeds is dropped).
@@ -1897,8 +1902,12 @@ bool MaterializeIndirectDescriptor(
 		// itself, so the heap covers every record up to the largest key.
 		const uint64_t records =
 		    keys.empty() ? 0u : uint64_t {*std::ranges::max_element(keys)} + 1u;
+		const size_t key_limit =
+		    program.info.images[resource_index].dimension == Decoder::ImageDimension::Dim3D
+		        ? BindlessVolumeKeys
+		        : BindlessTableKeys;
 		if (sources.empty() && indirect.workgroup_axis == UINT32_MAX &&
-		    indirect.pointer_offset == UINT32_MAX && keys.size() > BindlessTableKeys &&
+		    indirect.pointer_offset == UINT32_MAX && keys.size() > key_limit &&
 		    dword_count == 8u && indirect.table_stride != 0u &&
 		    (indirect.table_stride & 3u) == 0u && (indirect.table_offset & 3u) == 0u &&
 		    (indirect.table_immediate & 3u) == 0u && records * indirect.table_stride <= UINT32_MAX) {

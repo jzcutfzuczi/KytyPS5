@@ -216,6 +216,47 @@ void TestRetranslate() {
         "a key's entry follows its heap to the new region");
 }
 
+// A slot whose last key took another slot keeps its image but is no longer
+// reachable: the renderer stops refreshing the image (which kept every texture
+// a rewritten record ever named in device memory), and draws of the heap stop
+// visiting it.
+void TestUnreachableSlots() {
+  std::vector<uint32_t> entries(64, 0);
+  BindlessTranslation table(entries, 4);
+  const auto heap = table.FindOrCreateHeap(Key(0x1000), 2);
+  const auto other = table.FindOrCreateHeap(Key(0x2000), 2);
+  const auto slot = table.AllocateSlot(Common::SlotId{7}, 70, 0x10);
+  Check(!table.GetSlot(slot).Reachable() &&
+            !table.GetSlot(BindlessTranslation::PlaceholderSlot).Reachable(),
+        "a slot no key names is not reachable");
+  table.Translate(table.EntryOf(heap, 0, 0), slot);
+  table.Translate(table.EntryOf(heap, 1, 0), slot);
+  table.Translate(table.EntryOf(other, 0, 0), slot);
+  table.Retranslate(table.EntryOf(heap, 0, 0),
+                    BindlessTranslation::PlaceholderSlot);
+  Check(table.GetSlot(slot).Reachable() && table.GetHeap(heap).slots.size() == 1,
+        "a slot another key of the heap names stays with the heap");
+  table.Retranslate(table.EntryOf(heap, 1, 0),
+                    BindlessTranslation::PlaceholderSlot);
+  Check(table.GetSlot(slot).Reachable() && table.GetHeap(heap).slots.empty() &&
+            table.GetHeap(other).slots.size() == 1,
+        "a heap drops a slot when its last key leaves, the other heap keeps it");
+  table.Retranslate(table.EntryOf(other, 0, 0),
+                    BindlessTranslation::PlaceholderSlot);
+  Check(table.GetSlot(slot).InUse() && !table.GetSlot(slot).Reachable() &&
+            table.GetHeap(other).slots.empty(),
+        "a slot whose last key left keeps its image but is not reachable");
+  table.Retranslate(table.EntryOf(heap, 0, 0), slot);
+  Check(table.GetSlot(slot).Reachable() && table.GetHeap(heap).slots.size() == 1,
+        "a key that names the image again makes its slot reachable again");
+  // The heap grows: its old region is dead and names nothing.
+  table.FindOrCreateHeap(Key(0x1000), 4);
+  table.Retranslate(table.EntryOf(heap, 0, 0),
+                    BindlessTranslation::PlaceholderSlot);
+  Check(!table.GetSlot(slot).Reachable() && table.GetHeap(heap).slots.empty(),
+        "entries of a region a heap left do not keep a slot reachable");
+}
+
 // A slot freed while submitted work may still read it is held until the GPU
 // finished the tick it was freed at: a wave that read one of its entries
 // before the entry went pending reads the slot's descriptor afterwards, and a
@@ -326,6 +367,7 @@ int main() {
   TestReset();
   TestSlotOnes();
   TestRetranslate();
+  TestUnreachableSlots();
   TestHeldSlots();
   TestReportSchedule();
   TestDiagnosticMarker();

@@ -31,7 +31,19 @@ struct HeapState {
 // is: in Saros 0.9-1.8 GiB of the blocks held no image or buffer, and with 64 MiB still
 // 1.5-3.2 GiB after the scene changed (0.2-1.0 GiB with 16 MiB). Requests above half the block
 // size get memory of their own; that makes about 500 memory objects, of the 4096 Vulkan allows.
-inline constexpr uint64_t AllocatorBlockSize = 16 * MiB;
+//
+// AMD's Windows driver puts no limit on the number of memory objects. There the blocks are 4 MiB:
+// a small image that stays behind after a scene change then keeps 4 MiB instead of 16 (back in
+// the hall 0.4-0.5 GiB of the blocks were empty instead of 1.1-1.7 GiB, with the same frame rate
+// and as many hitches; 2 MiB saved 0.2 GiB more, with a few more hitches). It takes 650-1050
+// memory objects instead of 370-420.
+inline constexpr uint64_t AllocatorBlockSize      = 16 * MiB;
+inline constexpr uint64_t AllocatorSmallBlockSize = 4 * MiB;
+inline constexpr uint32_t ManyMemoryObjects       = 65536;
+
+[[nodiscard]] constexpr uint64_t ChooseAllocatorBlockSize(uint32_t max_memory_objects) {
+	return max_memory_objects >= ManyMemoryObjects ? AllocatorSmallBlockSize : AllocatorBlockSize;
+}
 
 // Memory of the heap that VMA does not own: the driver's local-memory surface for spills and
 // private arrays, pipelines, descriptor heaps, swapchain images.

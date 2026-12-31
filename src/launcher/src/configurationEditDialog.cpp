@@ -329,6 +329,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_lazy_bda_sync->setChecked(info.lazy_bda_sync);
 	m_ui->checkBox_game_thread_readbacks->setChecked(info.game_thread_readbacks);
 	m_ui->checkBox_skip_overwritten_textures->setChecked(info.skip_overwritten_textures);
+	m_ui->checkBox_diagnostics->setChecked(info.diagnostics);
 	m_ui->checkBox_gpu_thread_priority->setChecked(info.gpu_thread_priority);
 	m_ui->checkBox_recording_thread->setChecked(info.recording_thread);
 	m_ui->checkBox_skip_notice_screen->setChecked(info.skip_notice_screen);
@@ -606,6 +607,7 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.lazy_bda_sync             = ui.checkBox_lazy_bda_sync->isChecked();
 	info.game_thread_readbacks     = ui.checkBox_game_thread_readbacks->isChecked();
 	info.skip_overwritten_textures = ui.checkBox_skip_overwritten_textures->isChecked();
+	info.diagnostics               = ui.checkBox_diagnostics->isChecked();
 	info.gpu_thread_priority       = ui.checkBox_gpu_thread_priority->isChecked();
 	info.recording_thread          = ui.checkBox_recording_thread->isChecked();
 	info.skip_notice_screen        = ui.checkBox_skip_notice_screen->isChecked();

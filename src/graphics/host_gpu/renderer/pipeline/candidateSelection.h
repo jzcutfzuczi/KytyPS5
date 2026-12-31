@@ -19,19 +19,28 @@ namespace Libs::Graphics {
 // shader went QuietFrames observed frames without selecting it, or without selecting anything
 // of its table. Only frames in which the candidate was bound with feedback count, so a program
 // that does not run makes no candidate quiet. A demoted candidate is still reported when it is
-// selected: that is a miss (the access read the null descriptor), after which the table binds
-// every candidate for the rest of the session. Tables a shader writes are never demoted: a store
+// selected: that is a miss (the access read the null descriptor), after which the candidates of
+// that table stay bound for MissFactor times as many unselected frames, up to MaxQuietFrames.
+// (Binding every candidate of the table for the rest of the session instead kept every image its
+// past descriptors name: after two hours of Saros 8.2 of 12 GiB, against 3.3 GiB at the same
+// place in a new session, and 34 instead of 42 fps.) Tables a shader writes are never demoted: a store
 // to a null descriptor is dropped (the caller passes `writes`). A table that went QuietFrames
 // frames without any selection is demoted as a whole at any time (BindsNull): its draw does not
 // sample it. Single quiet candidates of a table in use are demoted only while device memory is
-// short (NullingGate), because a candidate selected again reads null until the miss turns the table
-// eager; the selections are recorded either way, so the first frame under pressure demotes the
+// short (NullingGate), because a candidate selected again reads null until the miss is learned;
+// the selections are recorded either way, so the first frame under pressure demotes the
 // candidates that were already quiet and none that were selected recently.
 //
 // Not thread-safe: the GPU thread prepares the bindings and reads the feedback.
 class CandidateSelection {
 public:
 	static constexpr uint32_t QuietFrames = 64;
+	// The most unselected frames a table's misses can ask for, and the factor of each miss.
+	static constexpr uint32_t MaxQuietFrames = 4096;
+	static constexpr uint32_t MissFactor     = 8;
+	// Misses this soon after one that raised the table's limit are learned from the frames that
+	// were already recorded then: they do not raise it again.
+	static constexpr uint64_t MissSettleFrames = 16;
 	// Candidates not bound for this many frames are forgotten; bound again they start quiet-free.
 	static constexpr uint64_t ForgetFrames = 1024;
 
@@ -48,7 +57,8 @@ public:
 		uint64_t observed   = 0;
 		uint64_t selected   = 0;
 		uint32_t quiet      = 0; // Observed frames in which nothing of the table was selected.
-		bool     eager      = false;
+		uint32_t quiet_limit = QuietFrames; // Unselected frames before a candidate is demoted.
+		uint64_t raised      = 0;           // Frame of the last miss that raised quiet_limit.
 		// The shader selected a candidate whose memory was overwritten: none of the table's is
 		// skipped for that any more.
 		bool                                    reads_overwritten = false;
@@ -69,8 +79,8 @@ public:
 	}
 
 	[[nodiscard]] static bool Demotes(const Table& table, const Candidate& candidate, bool writes) {
-		return !writes && !table.eager &&
-		       (table.quiet >= QuietFrames || candidate.quiet >= QuietFrames);
+		return !writes &&
+		       (table.quiet >= table.quiet_limit || candidate.quiet >= table.quiet_limit);
 	}
 
 	// Whether a candidate binds as null: always when its whole table is quiet, a single quiet
@@ -78,11 +88,13 @@ public:
 	[[nodiscard]] static bool BindsNull(const Table& table, const Candidate& candidate, bool writes,
 	                                    bool nulling_candidates) {
 		return Demotes(table, candidate, writes) &&
-		       (nulling_candidates || table.quiet >= QuietFrames);
+		       (nulling_candidates || TableQuiet(table));
 	}
 
 	// Whether a demoted candidate was demoted with its whole table.
-	[[nodiscard]] static bool TableQuiet(const Table& table) { return table.quiet >= QuietFrames; }
+	[[nodiscard]] static bool TableQuiet(const Table& table) {
+		return table.quiet >= table.quiet_limit;
+	}
 
 	// Feedback of a decoded frame: first every selection of the frame (Selected), then every
 	// candidate bound in it (Observed). `candidate` is null for the root's own ordinal and spares.
@@ -102,12 +114,16 @@ public:
 			candidate->quiet    = candidate->selected == frame ? 0u : Saturated(candidate->quiet);
 		}
 	}
-	// A demoted candidate was selected. Returns true when this turned the table eager.
-	bool Missed(Table& table) {
+	// A demoted candidate was selected in `frame`. Returns true when this raised the table's limit.
+	bool Missed(Table& table, uint64_t frame) {
 		m_misses++;
-		if (table.eager) return false;
-		table.eager = true;
-		m_eager_tables++;
+		if (table.quiet_limit >= MaxQuietFrames ||
+		    (table.raised != 0 && frame < table.raised + MissSettleFrames)) {
+			return false;
+		}
+		if (table.raised == 0) m_raised_tables++;
+		table.quiet_limit = std::min(table.quiet_limit * MissFactor, MaxQuietFrames);
+		table.raised      = frame;
 		return true;
 	}
 
@@ -129,15 +145,16 @@ public:
 	}
 
 	[[nodiscard]] size_t   TableCount() const noexcept { return m_tables.size(); }
-	[[nodiscard]] size_t   EagerTables() const noexcept { return m_eager_tables; }
+	// Tables whose limit misses raised.
+	[[nodiscard]] size_t   RaisedTables() const noexcept { return m_raised_tables; }
 	[[nodiscard]] uint64_t Misses() const noexcept { return m_misses; }
 
 private:
-	static uint32_t Saturated(uint32_t quiet) { return std::min(quiet + 1u, QuietFrames * 4u); }
+	static uint32_t Saturated(uint32_t quiet) { return std::min(quiet + 1u, MaxQuietFrames); }
 
 	std::unordered_map<uint64_t, Table> m_tables;
-	size_t                              m_eager_tables = 0;
-	uint64_t                            m_misses       = 0;
+	size_t                              m_raised_tables = 0;
+	uint64_t                            m_misses        = 0;
 };
 
 // Whether long unselected candidates bind as null at all. A selection of a null candidate is
