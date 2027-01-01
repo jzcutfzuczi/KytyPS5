@@ -1,10 +1,33 @@
 # Changelog
 
-Community build of 2026-12-31 (v3.1), based on the Saros fork
+Community build of 2027-01-01 (v3.2), based on the Saros fork
 [CarRamRod-963/KytyPS5 `saros-v0.1.26`](https://github.com/CarRamRod-963/KytyPS5/releases/tag/saros-v0.1.26).
 Everything new in v0.1.26 is included. This file lists only what this build adds.
 
 Unofficial test build. Please do not report its problems to the KytyPS5 or CarRamRod-963 projects.
+
+## New in v3.2
+
+Faster and smoother while walking. Picture quality, resolution and ray tracing are unchanged.
+
+- **Less waiting for the graphics card:** the game reads back a lot of data the GPU has written. That data was usually finished long ago, but fetching it queued behind all other GPU work, and the game's main thread waited about a third of the time while walking. It is now fetched over the GPU's separate copy queue. Cards without one use the old way.
+- **Finished frames are shown at once.** They used to wait for the next step of a fixed 4.2 ms grid, which made short and long frames alternate more than needed.
+
+| Real fps while walking, Resizable BAR on | v3.1 | v3.2 |
+|---|---|---|
+| Area before the second boss (Prophet) | 35 fps (32-40) | **49 fps** (49-50) |
+| Rocky outdoor area | 47 fps (44-51) | **54 fps** (51-56) |
+| Frames over 45 ms in 20 seconds, before the boss | 33 | **2** |
+| Frames over 45 ms in 20 seconds, rocky area | 5.5 | 4 |
+| Jumps of more than 8 ms from one frame to the next | 24-34 % | **5-6 %** |
+
+**Resizable BAR (Smart Access Memory) was on** for these numbers. RX 9070 XT, PS5 Pro mode with ray tracing, FSR, Balanced, HDR, frame generation on; only real frames are counted. The same 20 second route, both versions in turns, 4 to 5 runs each.
+
+Without Resizable BAR the first change alone was measured on the same two places: 31 to 36 fps and 40 to 44 fps (3 runs each).
+
+Checked: 57,500 copies compared byte for byte with the old way, pictures at five places, dying and restarting. Not checked: a long play session, boss fights, other graphics cards.
+
+To update from v2, v3 or v3.1, extract v3.2 over your old folder: settings, saves and shader cache stay.
 
 ## New in v3.1
 
@@ -63,7 +86,7 @@ Measured on an RX 9070 XT (Resizable BAR off), Core Ultra 5 250KF Plus, 2560x144
 | Turning the camera at a cave exit (average) | 44-45 fps | **47-48 fps** |
 | Standing still, six places | 36-48 fps | **37-50 fps** |
 
-"This build" in this section is v2; see above for v3.
+"This build" in this section is v2; see above for the newer versions.
 
 | Render quality in the launcher (Pro mode, FSR) | Original | Balanced | Performance |
 |---|---|---|---|
@@ -112,7 +135,7 @@ What made the difference:
 ## Known problems
 
 - **Glowing orbs can turn into large solid white squares.** Cause not found yet. If you see it, try turning off "Skip overwritten textures" in the launcher; it is not confirmed that this helps.
-- **The start of the game is still the slowest part:** about 32 to 43 real fps standing still in the first large hall and around it (RX 9070 XT, Balanced), less while moving or loading.
+- **The start of the game is still the slowest part:** about 32 to 43 real fps standing still in the first large hall and around it (RX 9070 XT, Balanced, measured with v3 and Resizable BAR off), less while moving or loading.
 - **Stutter on the first run through an area,** sometimes over a second, while shaders are built. It gets better the more you play. Keep the folder `_PipelineCache` when you update.
 - **Frame generation draws blocky edges and small squares around fast glowing projectiles.** Turn off "Frame generation" in the launcher for a clean picture.
 - Squares or other artifacts were seen briefly a few times on loading screens. Cause not found yet.
@@ -124,5 +147,5 @@ What made the difference:
 
 ## Not tested
 
-- Any system other than the one above: other Radeon cards, NVIDIA, Intel, Resizable BAR on, other resolutions.
+- Any system other than the one above: other Radeon cards, NVIDIA, Intel, other resolutions.
 - A long play session, many fights or the whole game with exactly this build.

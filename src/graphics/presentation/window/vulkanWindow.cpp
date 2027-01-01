@@ -856,7 +856,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.robust_buffer_access_enabled ? "robustBufferAccess2" : "shader checks");
 
 	const float                     queue_priority = 1.0f;
-	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {};
+	std::array<vk::DeviceQueueCreateInfo, 3> queue_create_infos {};
 	uint32_t                                 queue_create_count = 1;
 	queue_create_infos[0] = {
 	    .queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = &queue_priority};
@@ -874,6 +874,26 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 			graphics.async_queue_family = static_cast<uint32_t>(family - families.begin());
 			queue_create_infos[queue_create_count]                    = queue_create_infos[0];
 			queue_create_infos[queue_create_count++].queueFamilyIndex = graphics.async_queue_family;
+		}
+	}
+	{
+		uint32_t family_count = 0;
+		physical_device.getQueueFamilyProperties(&family_count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(family_count);
+		physical_device.getQueueFamilyProperties(&family_count, families.data());
+		const auto family = std::ranges::find_if(families, [](const auto& candidate) {
+			return candidate.queueCount != 0 &&
+			       (candidate.queueFlags & vk::QueueFlagBits::eTransfer) &&
+			       !(candidate.queueFlags &
+			         (vk::QueueFlagBits::eCompute | vk::QueueFlagBits::eGraphics |
+			          vk::QueueFlagBits::eVideoDecodeKHR | vk::QueueFlagBits::eVideoEncodeKHR));
+		});
+		if (family != families.end()) {
+			graphics.transfer_queue_family = static_cast<uint32_t>(family - families.begin());
+			graphics.buffer_families = {queue_family, graphics.transfer_queue_family};
+			queue_create_infos[queue_create_count] = queue_create_infos[0];
+			queue_create_infos[queue_create_count++].queueFamilyIndex =
+			    graphics.transfer_queue_family;
 		}
 	}
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
@@ -1345,6 +1365,10 @@ void WindowContext::CreateVulkan() {
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	if (graphic_ctx.async_queue_family != static_cast<uint32_t>(-1)) {
 		graphic_ctx.device.getQueue(graphic_ctx.async_queue_family, 0, &graphic_ctx.async_queue);
+	}
+	if (graphic_ctx.transfer_queue_family != static_cast<uint32_t>(-1)) {
+		graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, 0,
+		                            &graphic_ctx.transfer_queue);
 	}
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	submitter             = std::make_unique<QueueSubmitter>(graphic_ctx);

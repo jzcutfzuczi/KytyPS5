@@ -92,6 +92,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	// Every buffer gets a device address, so that a lost-device report can tell which buffer a
 	// faulting address lies in (GraphicContext::device_addresses).
 	buffer_info.usage = flags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	graphics.ShareBuffer(buffer_info);
 	VmaAllocationCreateInfo allocation_info {};
 	allocation_info.flags =
 	    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
@@ -246,6 +247,7 @@ namespace {
 	    vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
 	info.size         = size;
 	info.usage        = flags;
+	graphics.ShareBuffer(info);
 	vk::Buffer handle = nullptr;
 	const auto result = graphics.device.createBuffer(&info, nullptr, &handle);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);

@@ -353,6 +353,13 @@ void BufferCache::KeepAccessedBdaBuffers() {
 
 void BufferCache::DeleteBuffer(BufferId id) {
 	WaitGuestCopies(id);
+	for (const auto& window: m_window_downloads) {
+		// The transfer queue reads the buffer: its end is not ordered with the graphics ticks.
+		if (window->ticket && window->buffer_id == id &&
+		    !window->finished.load(std::memory_order_acquire)) {
+			m_readback_queue->Wait(*window->ticket);
+		}
+	}
 	if (m_slot_buffers[id].gpu_write_open) {
 		std::erase(m_open_writes, id);
 	}
@@ -550,6 +557,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
       m_texture_cache(texture_cache) {
+	m_readback_queue = ReadbackQueue::Create(graphics, scheduler);
 	if (SparseBuffer::Supported(graphics)) {
 		auto table =
 		    std::make_unique<SparseBuffer>(graphics, scheduler, AllFlags, BDA_PAGETABLE_SIZE);
@@ -1015,8 +1023,12 @@ void BufferCache::StartGuestDownloads(std::span<const GuestReadback> requests) {
 			continue;
 		}
 		const auto [base, size] = GuestDownloadRange(request);
-		if (!IsRegionRegistered(base, size) || !IsRegionGpuModified(base, size) ||
-		    SubmittedDownloadTick(base, size) != 0) {
+		if (!IsRegionRegistered(base, size) || !IsRegionGpuModified(base, size)) {
+			continue;
+		}
+		// A submitted download on the graphics queue may have much work before it.
+		if (const auto tick = SubmittedDownloadTick(base, size);
+		    tick != 0 && (m_readback_queue == nullptr || m_scheduler.IsFree(tick))) {
 			continue;
 		}
 		const auto pages = Common::AlignUp(base + size, CACHING_PAGESIZE) -
@@ -1024,8 +1036,10 @@ void BufferCache::StartGuestDownloads(std::span<const GuestReadback> requests) {
 		if (pages > MaxHotTouchPages * CACHING_PAGESIZE) {
 			continue;
 		}
-		TouchHotPages(base, size);
-		m_pending_async.Add(Common::AlignDown(base, CACHING_PAGESIZE), pages);
+		if (FindWindowDownload(base, size) != nullptr || !RecordWindowDownload(base, size) ||
+		    m_window_downloads.back()->ticket) {
+			continue; // Under way, not possible, or already submitted.
+		}
 		if (!reason) {
 			reason = request.reason;
 		}
@@ -1038,19 +1052,279 @@ void BufferCache::StartGuestDownloads(std::span<const GuestReadback> requests) {
 
 std::pair<uint64_t, uint64_t>
 BufferCache::GuestDownloadRange(const GuestReadback& request) {
-	return {request.vaddr, request.kind == GuestReadback::Kind::Around ? 1u : request.size};
+	// Whole tracker pages: the guest waits for the page it faulted on, and the GPU may have
+	// written other bytes of it than the one the fault names.
+	const auto begin = Common::AlignDown(request.vaddr, TRACKER_PAGE_SIZE);
+	const auto bytes = request.kind == GuestReadback::Kind::Around ? 1u : request.size;
+	return {begin, Common::AlignUp(request.vaddr + bytes, TRACKER_PAGE_SIZE) - begin};
+}
+
+std::shared_ptr<BufferCache::WindowDownload> BufferCache::FindWindowDownload(uint64_t vaddr,
+                                                                             uint64_t size) {
+	for (const auto& window: m_window_downloads) {
+		if (vaddr < window->base || vaddr + size > window->base + window->size ||
+		    window->finished.load(std::memory_order_acquire)) {
+			continue;
+		}
+		const auto first = vaddr / CACHING_PAGESIZE - window->base / CACHING_PAGESIZE;
+		const auto last  = (vaddr + size - 1u) / CACHING_PAGESIZE - window->base / CACHING_PAGESIZE;
+		bool       valid = true;
+		for (auto page = first; valid && page <= last; page++) {
+			valid = window->current[page].load(std::memory_order_acquire);
+		}
+		if (valid) {
+			return window;
+		}
+	}
+	return nullptr;
+}
+
+bool BufferCache::RecordWindowDownload(uint64_t vaddr, uint64_t size) {
+	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+	if (owner == nullptr || !*owner || m_scheduler.Current().IsInvalid()) {
+		return false;
+	}
+	const auto& buffer         = m_slot_buffers[*owner];
+	const auto  buffer_address = buffer.CpuAddress();
+	if (!buffer.IsInBounds(vaddr, size)) {
+		return false;
+	}
+	const auto base = std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer_address);
+	const auto end  = std::min(std::max(base + DownloadWindowSize, vaddr + size),
+	                           buffer_address + buffer.Size());
+	if (((base | end) & (CACHING_PAGESIZE - 1u)) != 0 ||
+	    m_taken_downloads.Intersects(base, end - base)) {
+		return false;
+	}
+
+	auto window            = std::make_shared<WindowDownload>();
+	window->base           = base;
+	window->size           = end - base;
+	window->buffer_address = buffer_address;
+	window->buffer_id      = *owner;
+	window->current =
+	    std::vector<std::atomic<bool>>(static_cast<size_t>((end - base) / CACHING_PAGESIZE));
+	for (auto& current: window->current) {
+		current.store(true, std::memory_order_relaxed);
+	}
+	uint64_t   total   = 0;
+	const auto collect = [&] {
+		window->copies.clear();
+		total = 0;
+		m_gpu_modified_ranges.ForEachInRange(base, end - base, [&](uint64_t begin, uint64_t last) {
+			for (auto start = begin; start < last;) {
+				// By caching page: a page left out keeps its bytes for a later download.
+				const auto page = (start - base) / CACHING_PAGESIZE;
+				const auto stop = std::min(last, base + (page + 1u) * CACHING_PAGESIZE);
+				if (window->current[page].load(std::memory_order_relaxed)) {
+					window->copies.emplace_back(start - buffer_address, total, stop - start);
+					total += Common::AlignUp(stop - start, 64);
+				}
+				start = stop;
+			}
+		});
+	};
+
+	if (m_readback_queue != nullptr) {
+		auto& master = m_scheduler.GetMasterSemaphore();
+		master.Refresh();
+		while (!m_recorded_writes.empty() && m_recorded_writes.front().tick != 0 &&
+		       master.IsFree(m_recorded_writes.front().tick)) {
+			m_recorded_writes.pop_front();
+		}
+		// The copy waits for the latest write of the pages asked for. Pages of the window written
+		// after that stay out of it.
+		std::vector<uint64_t> written(window->current.size(), 0);
+		for (const auto& write: m_recorded_writes) {
+			const auto from = std::max(write.address, base);
+			const auto to   = std::min(write.end, end);
+			const auto tick = write.tick != 0 ? write.tick : m_scheduler.CurrentTick();
+			if (from >= to) {
+				continue;
+			}
+			for (auto page = (from - base) / CACHING_PAGESIZE;
+			     page <= (to - 1u - base) / CACHING_PAGESIZE; page++) {
+				written[page] = std::max(written[page], tick);
+			}
+		}
+		uint64_t tick = 0;
+		for (auto page = (vaddr - base) / CACHING_PAGESIZE;
+		     page <= (vaddr + size - 1u - base) / CACHING_PAGESIZE; page++) {
+			tick = std::max(tick, written[page]);
+		}
+		for (size_t page = 0; page < written.size(); page++) {
+			if (written[page] > tick) {
+				window->current[page].store(false, std::memory_order_relaxed);
+			}
+		}
+		collect();
+		if (tick >= m_scheduler.CurrentTick()) {
+			m_scheduler.Flush();
+			if (tick >= m_scheduler.CurrentTick()) {
+				// Nothing was recorded since the last submission: that one holds the write (a
+				// command boundary stamps a write with the tick it finds).
+				tick = m_scheduler.CurrentTick() - 1u;
+			}
+		}
+		// The wait orders the copy behind the writes even when they finished already.
+		window->tick   = std::max(tick, master.KnownGpuTick());
+		window->ticket = m_readback_queue->Copy(buffer.Handle(), window->copies, total,
+		                                        master.Handle(), window->tick);
+		if (window->ticket) {
+			window->data = window->ticket->data;
+			ForgetColorMetadataChecks(base, end - base);
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total);
+			ForgetFinishedWindows();
+			m_window_downloads.push_back(std::move(window));
+			return true;
+		}
+		for (auto& current: window->current) {
+			current.store(true, std::memory_order_relaxed);
+		}
+	}
+
+	collect();
+	if (window->copies.empty()) {
+		return false;
+	}
+	const auto [mapped, offset] = m_download_buffer.Map(total, 64, false);
+	if (mapped == nullptr) {
+		return false;
+	}
+	m_download_buffer.Commit();
+	ForgetColorMetadataChecks(base, end - base);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total);
+	window->data = mapped;
+	window->tick = m_scheduler.CurrentTick();
+
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto              native = command.Handle();
+	vk::BufferMemoryBarrier before {};
+	before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	before.buffer              = buffer.Handle();
+	before.offset              = 0;
+	before.size                = buffer.Size();
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
+	                       nullptr);
+	auto regions = window->copies;
+	for (auto& region: regions) {
+		region.dstOffset += offset;
+	}
+	native.copyBuffer(buffer.Handle(), m_download_buffer.Handle(),
+	                  static_cast<uint32_t>(regions.size()), regions.data());
+	auto after          = before;
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	after.buffer        = m_download_buffer.Handle();
+	after.offset        = offset;
+	after.size          = total;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands |
+	                           vk::PipelineStageFlagBits::eHost,
+	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+
+	ForgetFinishedWindows();
+	m_window_downloads.push_back(window);
+	m_scheduler.DeferPriorityOperation(
+	    [this, window, offset, total] {
+		    m_download_buffer.Invalidate(offset, total);
+		    PublishWindow(*window);
+	    },
+	    GuestWrites {base, end - base});
+	return true;
+}
+
+void BufferCache::ForgetFinishedWindows() {
+	std::erase_if(m_window_downloads, [this](const std::shared_ptr<WindowDownload>& window) {
+		if (window->finished.load(std::memory_order_acquire)) {
+			return true;
+		}
+		// A copy that was handed to nobody (its request found another answer) keeps no slot.
+		if (window->ticket && window.use_count() == 1 && m_readback_queue->Done(*window->ticket)) {
+			m_readback_queue->Release(*window->ticket);
+			return true;
+		}
+		return false;
+	});
+}
+
+void BufferCache::PublishWindow(WindowDownload& window) {
+	const auto&            copies = window.copies;
+	std::vector<Published> published;
+	size_t                 next = 0;
+	for (size_t page = 0; page < window.current.size(); page++) {
+		const auto address = window.base + page * CACHING_PAGESIZE;
+		while (next < copies.size() &&
+		       window.buffer_address + copies[next].srcOffset + copies[next].size <= address) {
+			++next;
+		}
+		if (next == copies.size() ||
+		    window.buffer_address + copies[next].srcOffset >= address + CACHING_PAGESIZE) {
+			continue;
+		}
+		m_memory_tracker.PublishGpuModified(
+		    address, CACHING_PAGESIZE,
+		    [&] { return window.current[page].load(std::memory_order_acquire); },
+		    [&](uint64_t begin, uint64_t bytes) noexcept {
+			    for (auto i = next; i < copies.size(); ++i) {
+				    const auto start = window.buffer_address + copies[i].srcOffset;
+				    if (start >= begin + bytes) {
+					    break;
+				    }
+				    const auto from = std::max(begin, start);
+				    const auto to   = std::min(begin + bytes, start + copies[i].size);
+				    if (from < to) {
+					    const Common::GuestStoreScope store_path(
+					        Common::GuestStorePath::AsyncReadback, window.buffer_address);
+					    LibKernel::Memory::WriteBacking(
+					        from, window.data + copies[i].dstOffset + (from - start), to - from);
+				    }
+			    }
+			    published.push_back({begin, bytes});
+		    });
+	}
+	if (!published.empty()) {
+		std::lock_guard lock(m_published_mutex);
+		m_published.insert(m_published.end(), published.begin(), published.end());
+		m_published_pending.store(true, std::memory_order_release);
+	}
+	window.finished.store(true, std::memory_order_release);
+}
+
+void BufferCache::WaitWindow(WindowDownload& window) {
+	const auto wait_start = std::chrono::steady_clock::now();
+	m_readback_queue->Wait(*window.ticket);
+	Common::GpuTiming::Sync().AddWait(
+	    Common::GpuTiming::CurrentSyncReason(),
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+	                                                         wait_start)
+	        .count());
+	std::lock_guard lock(window.publish_mutex);
+	if (!window.finished.load(std::memory_order_acquire)) {
+		PublishWindow(window);
+		m_readback_queue->Release(*window.ticket);
+	}
 }
 
 bool BufferCache::HandOffDownload(const GuestReadback& request) {
 	const auto [first, bytes] = GuestDownloadRange(request);
-	const auto tick           = SubmittedDownloadTick(first, bytes);
-	if (tick == 0) {
+	auto window               = FindWindowDownload(first, bytes);
+	auto tick = window != nullptr ? window->tick : SubmittedDownloadTick(first, bytes);
+	if (tick == 0 && (window == nullptr || !window->ticket)) {
 		return false;
 	}
-	auto copy        = std::make_shared<GuestCopy>();
-	copy->base       = first;
-	copy->size       = bytes;
-	copy->wait_tick  = tick;
+	auto copy       = std::make_shared<GuestCopy>();
+	copy->base      = first;
+	copy->size      = bytes;
+	copy->wait_tick = tick;
+	if (window != nullptr && window->ticket) {
+		copy->window = std::move(window);
+	}
 	*request.handoff = std::move(copy);
 	return true;
 }
@@ -1141,6 +1415,16 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
 			}
 			return false;
 		});
+	}
+	// The same for the window downloads, page by page.
+	for (const auto& window: m_window_downloads) {
+		const auto begin = std::max(vaddr, window->base);
+		const auto end   = std::min(vaddr + size, window->base + window->size);
+		for (auto address = Common::AlignDown(begin, CACHING_PAGESIZE); address < end;
+		     address += CACHING_PAGESIZE) {
+			window->current[(address - window->base) / CACHING_PAGESIZE].store(
+			    false, std::memory_order_release);
+		}
 	}
 	if (m_hot_pages.empty()) {
 		return;
@@ -1271,8 +1555,12 @@ bool BufferCache::HandOffGuestCopy(const GuestReadback& request, Buffer& buffer,
 
 void BufferCache::RunGuestCopy(GuestCopy& copy) {
 	// As ReadBackInPlace: the write, then the publications of earlier downloads of these bytes.
-	(void)m_scheduler.GetMasterSemaphore().Wait(copy.wait_tick);
-	m_scheduler.WaitPriorityOperations(copy.wait_tick);
+	if (copy.window != nullptr) {
+		WaitWindow(*copy.window);
+	} else {
+		(void)m_scheduler.GetMasterSemaphore().Wait(copy.wait_tick);
+		m_scheduler.WaitPriorityOperations(copy.wait_tick);
+	}
 	if (copy.buffer != nullptr) {
 		const auto  copy_start = std::chrono::steady_clock::now();
 		const auto& intervals  = copy.intervals;
@@ -1883,7 +2171,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size, bool by_addres
 	buffer.bda_use_tick = m_gc_tick;
 	if (overlap.first != overlap.last) {
 		// The joined contents arrive by GPU copies recorded now.
-		NoteOpenWrite(buffer, id);
+		NoteOpenWrite(buffer, id, {buffer.CpuAddress(), buffer.Size()});
 	}
 	UploadConsumedUnbuffered(buffer);
 	Register(id);
@@ -1994,7 +2282,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	m_memory_tracker.SetGpuModifiedReadable(m_keep_readable, CACHING_PAGESIZE, true);
 	m_keep_readable.clear();
 	if (is_written) {
-		NoteOpenWrite(buffer, id);
+		NoteOpenWrite(buffer, id, {vaddr, size});
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 		++m_gpu_write_sequence;
@@ -2774,7 +3062,7 @@ uint64_t BufferCache::ReleaseParts(const ReleasePlan& plan) {
 	}
 	for (const auto id: kept) {
 		// The contents arrive by GPU copies recorded now.
-		NoteOpenWrite(m_slot_buffers[id], id);
+		NoteOpenWrite(m_slot_buffers[id], id, {m_slot_buffers[id].CpuAddress(), m_slot_buffers[id].Size()});
 		Register(id);
 		// Reports still on their way come from the watched entries of the old buffer: those
 		// accesses were made (NoteBdaAccess).
@@ -2821,7 +3109,16 @@ void BufferCache::ReleaseUnusedParts() {
 	m_release_end = tick;
 }
 
-void BufferCache::NoteOpenWrite(Buffer& buffer, BufferId id) {
+void BufferCache::NoteOpenWrite(Buffer& buffer, BufferId id, GuestRange range) {
+	if (m_readback_queue != nullptr) {
+		if (m_recorded_writes.size() >= 4096) {
+			// No guest thread asked for a while: the finished ones go in batches.
+			std::erase_if(m_recorded_writes, [&](const RecordedWrite& write) {
+				return write.tick != 0 && m_scheduler.IsFree(write.tick);
+			});
+		}
+		m_recorded_writes.push_back({range.address, range.End(), 0});
+	}
 	if (!buffer.gpu_write_open) {
 		buffer.gpu_write_open = true;
 		m_open_writes.push_back(id);
@@ -2865,7 +3162,7 @@ void BufferCache::TakeImageWriteBack(vk::Buffer source, uint64_t source_offset, 
 	for (const auto& part: parts) {
 		auto& buffer = m_slot_buffers[part.id];
 		command.copyBuffer(source, buffer.Handle(), 1, &part.copy);
-		NoteOpenWrite(buffer, part.id);
+		NoteOpenWrite(buffer, part.id, {buffer.CpuAddress() + part.copy.dstOffset, part.copy.size});
 	}
 	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
@@ -2913,6 +3210,10 @@ void BufferCache::NoteCommandBoundary() {
 		buffer.gpu_write_open = false;
 	}
 	m_open_writes.clear();
+	for (auto write = m_recorded_writes.rbegin();
+	     write != m_recorded_writes.rend() && write->tick == 0; ++write) {
+		write->tick = tick;
+	}
 }
 
 void BufferCache::ProcessFaultBuffer() {

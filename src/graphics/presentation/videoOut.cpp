@@ -218,6 +218,8 @@ public:
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip();
+	// Whether a flip became ready since the last call.
+	bool TakeReady() { return m_ready.load(std::memory_order_relaxed) && m_ready.exchange(false); }
 	void Wait(VideoOutConfig& cfg, int index);
 
 private:
@@ -236,6 +238,7 @@ private:
 		RequestState                state;
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
+		bool                        any_blank; // No flip rate: due at the next blank.
 	};
 
 	Graphics::Presenter& m_presenter;
@@ -248,6 +251,7 @@ private:
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
 	uint64_t             m_next_request_id = 1;
+	std::atomic_bool     m_ready {false};
 };
 
 struct VideoOutDriver::Impl {
@@ -808,10 +812,22 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
 
 	std::chrono::nanoseconds total_wait {};
+	Clock::time_point        last_flip {};
 	while (!token.stop_requested()) {
 		const auto sleep_begin = Clock::now();
 		if (total_wait.count() > 0) {
-			Common::Thread::SleepNano(static_cast<uint64_t>(total_wait.count()));
+			// A flip that gets ready ends the wait: the blank period stretches and shrinks with the
+			// frames, as on a display with a variable refresh rate.
+			constexpr std::chrono::nanoseconds Step = std::chrono::microseconds(300);
+			for (auto left = total_wait; left.count() > 0 && !token.stop_requested();
+			     left = total_wait - (Clock::now() - sleep_begin)) {
+				Common::Thread::SleepNano(static_cast<uint64_t>(std::min(left, Step).count()));
+				// Never faster than the blanks: at most one flip in a period.
+				if (Clock::now() - last_flip >= period && m_flip_queue.TakeReady()) {
+					total_wait = Clock::now() - sleep_begin;
+					break;
+				}
+			}
 		}
 		if (token.stop_requested()) {
 			break;
@@ -820,7 +836,11 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		total_wait -= frame_begin - sleep_begin;
 
 		VblankBegin();
+		(void)m_flip_queue.TakeReady(); // This blank serves it.
 		bool presented = m_flip_queue.Flip();
+		if (presented) {
+			last_flip = frame_begin;
+		}
 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
 			if (!m_presenter.PresentLastFrame()) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
@@ -886,6 +906,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	r.master     = cfg.master;
 	r.generation = cfg.generation;
 	r.index      = index;
+	r.any_blank  = cfg.flip_rate == 0;
 	r.flip_arg   = flip_arg;
 	r.submit_ptc = LibKernel::KernelGetProcessTimeCounter();
 	r.source     = source;
@@ -1045,6 +1066,10 @@ void FlipQueue::Complete(uint64_t request_id) {
 	                            [request_id](const auto& r) { return r.id == request_id; });
 	if (request != m_requests.end()) {
 		request->state = RequestState::Ready;
+		// A flip rate counts in blanks: those keep their period.
+		if (request->any_blank) {
+			m_ready.store(true, std::memory_order_release);
+		}
 		m_mutex.Unlock();
 		return;
 	}

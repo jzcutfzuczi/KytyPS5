@@ -19,8 +19,10 @@
 #include "graphics/host_gpu/renderer/cache/inPlaceReadbacks.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/readbackHeat.h"
+#include "graphics/host_gpu/renderer/cache/readbackQueue.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
+#include <deque>
 #include <array>
 #include <atomic>
 #include <unordered_map>
@@ -431,7 +433,7 @@ private:
 	    std::span<const InPlaceReadbacks::Sample> known = {});
 	std::vector<uint8_t>      m_in_place_scratch;
 	// A GPU write of the buffer is being prepared; NoteCommandBoundary assigns it its tick.
-	void                  NoteOpenWrite(Buffer& buffer, BufferId id);
+	void                  NoteOpenWrite(Buffer& buffer, BufferId id, GuestRange range);
 
 	// Buffers whose unused parts the collector is releasing (see ReleaseIdleMs).
 	struct ReleasePlan {
@@ -468,6 +470,7 @@ private:
 	// what to copy. The bytes go from the buffer's mapping into guest memory the way an
 	// asynchronous download is published (MemoryTracker::PublishGpuModified, then m_published):
 	// under the tracking region's lock, and only while `current` holds.
+	struct WindowDownload;
 	struct GuestCopy {
 		struct Interval {
 			uint64_t address;
@@ -488,6 +491,8 @@ private:
 		// depend on the GPU thread, which may be blocked on the guest.
 		uint64_t              wait_tick = 0;
 		std::vector<Interval> intervals; // The window's GPU-dirty bytes, ascending.
+		// Set: the requester waits for this download and publishes it; nothing else applies.
+		std::shared_ptr<WindowDownload> window;
 	};
 	// A synchronous readback a guest thread waits for. Requests that arrive together (guest
 	// threads faulting at once) share one submission and one wait on the GPU thread.
@@ -588,6 +593,46 @@ private:
 	[[nodiscard]] static std::pair<uint64_t, uint64_t>
 	                   GuestDownloadRange(const GuestReadback& request);
 	[[nodiscard]] bool HandOffDownload(const GuestReadback& request);
+	// A window of a buffer's GPU-written bytes, fetched for a guest thread that faulted on one of
+	// its pages and published by the submission's completion like an asynchronous download. Stores
+	// of the guest walk through a window page by page: one download serves them all.
+	struct WindowDownload {
+		uint64_t base = 0;
+		uint64_t size = 0;
+		uint64_t tick = 0;
+		// One per caching page, cleared before a later GPU write of the page is recorded
+		// (NoteGpuWrite): the page is not published then and stays GPU-dirty.
+		std::vector<std::atomic<bool>> current;
+		std::atomic<bool>              finished {false};
+		// The packed bytes, and where each run of them belongs (srcOffset from buffer_address,
+		// dstOffset from data).
+		const uint8_t*              data           = nullptr;
+		uint64_t                    buffer_address = 0;
+		std::vector<vk::BufferCopy> copies;
+		// A copy of the transfer queue: the first guest thread that needs it publishes it.
+		std::optional<ReadbackQueue::Ticket> ticket;
+		BufferId                             buffer_id {};
+		std::mutex                           publish_mutex;
+	};
+	// Writes the window's bytes that are still current into guest memory.
+	void PublishWindow(WindowDownload& window);
+	void WaitWindow(WindowDownload& window);
+	void ForgetFinishedWindows();
+	// The GPU writes of guest memory that may not have executed yet, in the order they were
+	// recorded, with the tick that holds each (0: its command is still being prepared).
+	struct RecordedWrite {
+		uint64_t address;
+		uint64_t end;
+		uint64_t tick;
+	};
+	std::deque<RecordedWrite>      m_recorded_writes;
+	std::unique_ptr<ReadbackQueue> m_readback_queue; // Null: windows ride the graphics queue.
+	std::vector<std::shared_ptr<WindowDownload>> m_window_downloads; // Maybe unfinished.
+	// Records the download of the window around the range; false when it cannot be (nothing is
+	// recorded then, and the request is served on the GPU thread).
+	[[nodiscard]] bool     RecordWindowDownload(uint64_t vaddr, uint64_t size);
+	// The unfinished window download that publishes the whole range; null without one.
+	[[nodiscard]] std::shared_ptr<WindowDownload> FindWindowDownload(uint64_t vaddr, uint64_t size);
 	std::vector<uint64_t>       m_keep_readable;
 	std::vector<uint64_t>       m_make_unreadable;
 	// SynchronizeBda's scratch: the taken ranges, the buffer parts to synchronize, their buffers,

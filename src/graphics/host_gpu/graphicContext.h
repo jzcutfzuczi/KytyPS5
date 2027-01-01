@@ -108,6 +108,18 @@ struct GraphicContext {
 	// A compute queue beside `queue`, for frame generation alone (Fsr): null without it.
 	vk::Queue                          async_queue        = nullptr;
 	uint32_t                           async_queue_family = static_cast<uint32_t>(-1);
+	// The transfer queue for the readbacks guest threads wait for (ReadbackQueue): null without
+	// a queue family of its own. Buffers are shared between it and `queue` then.
+	vk::Queue                          transfer_queue        = nullptr;
+	uint32_t                           transfer_queue_family = static_cast<uint32_t>(-1);
+	std::array<uint32_t, 2>            buffer_families {};
+	void                               ShareBuffer(vk::BufferCreateInfo& info) const noexcept {
+		if (transfer_queue != nullptr) {
+			info.sharingMode           = vk::SharingMode::eConcurrent;
+			info.queueFamilyIndexCount = static_cast<uint32_t>(buffer_families.size());
+			info.pQueueFamilyIndices   = buffer_families.data();
+		}
+	}
 	vk::Queue                          queue        = nullptr;
 	// Submits the command schedulers' buffers on a thread of its own; null: they submit
 	// directly. Not owned.
